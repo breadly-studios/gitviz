@@ -1,0 +1,39 @@
+[project]
+name = "gitviz"
+version = "0.9.1"
+description = "Self-hosted git history visualizer: history extractor"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+gitviz-extract = "gitviz.extract:main"
+
+[dependency-groups]
+dev = [
+    "mypy==2.5.0",
+    "pytest==9.2.0",
+    "ruff==0.17.8",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.18,<0.15"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PTH"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

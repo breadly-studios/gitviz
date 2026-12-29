@@ -1,0 +1,67 @@
+# gitviz: git history viewer. See DEPLOY.md for folders, variables and ports.
+services:
+  extract:
+    build:
+      context: .
+      target: extract
+    image: gitviz-extract:0.9.1
+    pull_policy: build
+    restart: unless-stopped
+    init: true
+    environment:
+      # The one setting that is needed: the address of the Forgejo server.
+      GITVIZ_GIT_BASE_URL: ${GITVIZ_GIT_BASE_URL:-}
+      # "*" is every repository on the server, also ones that are created later.
+      GITVIZ_REPOS: ${GITVIZ_REPOS:-*}
+      GITVIZ_OWNER: ${GITVIZ_OWNER:-}
+      GITVIZ_FORGEJO_TOKEN: ${GITVIZ_FORGEJO_TOKEN:-}
+      GITVIZ_INTERVAL: ${GITVIZ_INTERVAL:-3600}
+      GITVIZ_MAX_COMMITS: ${GITVIZ_MAX_COMMITS:-20000}
+      GITVIZ_BRANCH: ${GITVIZ_BRANCH:-HEAD}
+      GITVIZ_LOG_LEVEL: ${GITVIZ_LOG_LEVEL:-INFO}
+    volumes:
+      # Mirrors (repos/), generated JSON (out/) and the heartbeat. Owned by uid 10001.
+      - ${DATA_DIR:-./data}/gitviz:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    mem_limit: 2g
+    pids_limit: 200
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  web:
+    build:
+      context: .
+      target: web
+    image: gitviz-web:0.9.1
+    pull_policy: build
+    restart: unless-stopped
+    ports:
+      # Only this server itself reaches the port: the proxy runs on it. See DEPLOY.md.
+      - "127.0.0.1:${GITVIZ_PORT:-8080}:8080"
+    init: true
+    environment:
+      GITVIZ_LOG_LEVEL: ${GITVIZ_LOG_LEVEL:-INFO}
+      # Hosts whose public repositories can be opened by URL. Set it empty to turn that off.
+      GITVIZ_FETCH_HOSTS: ${GITVIZ_FETCH_HOSTS-github.com,gitlab.com,codeberg.org}
+      # Names under which the viewer is opened, without port. Empty accepts any.
+      GITVIZ_ALLOWED_HOSTS: ${GITVIZ_ALLOWED_HOSTS:-}
+    volumes:
+      # Repositories opened by URL: short-lived clones and their JSON. Owned by uid 10001.
+      - ${DATA_DIR:-./data}/gitviz/fetched:/fetched
+      # Read-only view of the generated JSON, served at /data/<name>.json.
+      - ${DATA_DIR:-./data}/gitviz/out:/app/web/data:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    # git reads histories written by strangers; gitviz limits
+    # their size itself, and this is the backstop.
+    mem_limit: 1g
+    pids_limit: 200
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

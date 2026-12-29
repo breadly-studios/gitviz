@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en" data-theme="night-shift">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#08070f">
+  <title>GitViz · Watch repositories grow</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml" sizes="any">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="stylesheet" href="breadly/breadly.css">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1><a id="home" href="./" title="Back to the start page"><img class="logo" src="icon.svg" alt="" width="26" height="26"><span class="brand">GitViz</span></a><span id="repo"></span></h1>
+    <div id="views" class="segmented" role="group" aria-label="View" hidden>
+      <button id="view-galaxy" type="button" aria-pressed="true" title="Files, folders and the people who change them (V)">Galaxy</button>
+      <button id="view-web" type="button" aria-pressed="false" title="Commits, authors and branches (V)">Branches</button>
+    </div>
+    <div id="days-field" role="group" aria-label="What to show" hidden>
+      <select id="days" aria-label="Days to show"></select>
+      <label class="field" title="Commits that this server copies from elsewhere"><input id="mirrors" type="checkbox" checked> Mirrors</label>
+    </div>
+    <div class="actions">
+      <button id="repos-btn" type="button" class="btn" title="Back to the list of repositories" hidden>Repos</button>
+      <input id="file" type="file" accept=".json,application/json" class="visually-hidden">
+      <label class="btn" for="file" title="Open a gitviz JSON file (or drop one on the page)">Open JSON</label>
+      <button id="export-btn" type="button" class="btn" disabled aria-describedby="export-note">Export MP4</button>
+      <span id="export-note" class="note" hidden></span>
+      <button id="help-btn" type="button" class="btn" title="Keyboard shortcuts (?)" aria-label="Help">?</button>
+    </div>
+  </header>
+
+  <main>
+    <canvas id="view" aria-label="Animated history of the repository"></canvas>
+
+    <section id="info" aria-live="polite">
+      <div id="msg"></div>
+      <div id="meta"></div>
+      <div id="counter"></div>
+    </section>
+
+    <div id="tip" hidden>
+      <div id="tip-msg"></div>
+      <div id="tip-meta"></div>
+    </div>
+
+    <aside id="legend-panel">
+      <h2>Authors</h2>
+      <ul id="legend"></ul>
+    </aside>
+
+    <section id="error" role="alert" hidden>
+      <div class="error-head">
+        <h2 id="error-title"></h2>
+        <button id="error-close" type="button" class="btn" aria-label="Dismiss error">Close</button>
+      </div>
+      <ul id="error-list"></ul>
+      <p class="hint">Load another file with <strong>Open JSON</strong>, by drag and drop, or with <code>?data=path/to/file.json</code>.</p>
+    </section>
+
+    <p id="notice" role="status" hidden>
+      <span id="notice-text"></span>
+      <button id="notice-close" type="button" class="btn" aria-label="Dismiss notice">Close</button>
+    </p>
+
+    <section id="picker" aria-labelledby="picker-title" hidden>
+      <div class="picker-page br-backdrop"><div class="picker-inner">
+        <form id="fetch-form" hidden>
+          <h2>Watch a repository grow</h2>
+          <p>Paste the address of a public repository and watch its files light up like stars as people add, change and delete them.</p>
+          <div class="fetch-row">
+            <label class="visually-hidden" for="fetch-url">Repository URL</label>
+            <input id="fetch-url" type="text" inputmode="url" maxlength="500" autocomplete="off" autocapitalize="off" spellcheck="false"
+                   placeholder="https://github.com/owner/repository" aria-describedby="fetch-hosts fetch-status">
+            <button id="fetch-go" type="submit" class="btn primary">Visualize</button>
+          </div>
+          <p id="fetch-hosts" class="hint"></p>
+          <progress id="fetch-bar" max="100" aria-label="Progress" hidden></progress>
+          <p id="fetch-status" role="status" aria-live="polite"></p>
+        </form>
+        <section id="server" aria-labelledby="server-title" hidden>
+          <h2 id="server-title">The whole server</h2>
+          <p>Every commit in every repository and branch, as one galaxy.</p>
+          <div class="picker-tools">
+            <label class="visually-hidden" for="server-days">Days to show</label>
+            <select id="server-days"></select>
+            <button id="server-go" type="button" class="btn primary">Show the server</button>
+            <span id="server-count" role="status"></span>
+          </div>
+        </section>
+        <h2 id="picker-title" tabindex="-1">Repositories</h2>
+        <div class="picker-tools">
+          <label class="field" for="picker-filter">Filter</label>
+          <input id="picker-filter" type="search" maxlength="100" autocomplete="off" spellcheck="false"
+                 role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="picker-list"
+                 aria-describedby="picker-help">
+          <label class="field" for="picker-sort">Sort</label>
+          <select id="picker-sort">
+            <option value="last" selected>Last commit, newest first</option>
+            <option value="name">Name, A to Z</option>
+          </select>
+          <button id="picker-play-all" type="button" class="btn primary" title="Play the listed repositories one after another, without end" hidden>Play all</button>
+        </div>
+        <p id="picker-help" class="hint">Type to filter, Up and Down to choose, Enter to open.</p>
+        <p id="picker-status" role="status" aria-live="polite"></p>
+        <ul id="picker-list" role="listbox" aria-labelledby="picker-title"></ul>
+        <p class="hint">Or <a id="picker-sample" href="?data=sample.json">open the sample</a>, open a local file with <strong>Open JSON</strong>, or drop one on the page.</p>
+        <p class="hint"><a href="https://github.com/breadly-studios/gitviz" rel="noreferrer">Source code</a> (AGPL 3.0)</p>
+      </div></div>
+    </section>
+
+    <div id="boot" class="overlay">
+      Loading&hellip; If this message stays, open the page through a web server
+      (for example <code>python3 -m http.server</code> in this folder); browsers do not run
+      ES modules from <code>file://</code>.
+    </div>
+    <div id="drop" class="overlay" hidden>Drop a gitviz JSON file to load it</div>
+  </main>
+
+  <footer id="controls" class="bar controls">
+    <div class="buttons">
+      <button id="back" type="button" class="btn" title="Previous commit (Left)" aria-label="Previous commit">&#9664;</button>
+      <button id="play" type="button" class="btn primary" aria-pressed="false" title="Play or pause (Space)">Play</button>
+      <button id="fwd" type="button" class="btn" title="Next commit (Right)" aria-label="Next commit">&#9654;</button>
+      <label class="field">Speed <select id="speed" title="Commits per second (Up/Down)" aria-label="Speed, commits per second"></select></label>
+      <label class="field">Date <input id="date" type="date"></label>
+      <button id="fit" type="button" class="btn" title="Fit everything in view (F)">Fit</button>
+    </div>
+    <div class="track">
+      <canvas id="timeline" aria-label="Commit density timeline; click or drag to seek"></canvas>
+      <span id="curdate"></span>
+    </div>
+  </footer>
+
+  <dialog id="help">
+    <h2>Keyboard and mouse</h2>
+    <dl>
+      <dt>Space</dt><dd>Play or pause</dd>
+      <dt>Left / Right</dt><dd>Previous or next commit</dd>
+      <dt>Shift + Left / Right</dt><dd>Jump 10% of the history</dd>
+      <dt>Up / Down</dt><dd>Faster or slower</dd>
+      <dt>Home / End</dt><dd>First or last commit</dd>
+      <dt>+ / -</dt><dd>Zoom in or out</dd>
+      <dt>F</dt><dd>Fit everything in view and follow it again</dd>
+      <dt>V</dt><dd>Switch between the galaxy and the branches</dd>
+      <dt>N</dt><dd>Next repository, after <strong>Play all</strong></dd>
+      <dt>Beams</dt><dd>Green adds a file, orange changes it, red deletes it. On the whole server they have the color of the commit</dd>
+      <dt>Click a commit</dt><dd>In the branches: jump to the moment it was made</dd>
+      <dt>Drag, wheel, pinch</dt><dd>Pan and zoom</dd>
+      <dt>Timeline</dt><dd>Click or drag to seek</dd>
+      <dt>Authors</dt><dd>Click a name to hide or show that author</dd>
+    </dl>
+    <p class="hint"><a href="https://github.com/breadly-studios/gitviz" rel="noreferrer">Source code</a> (AGPL 3.0)</p>
+    <button id="help-close" type="button" class="btn primary">Close</button>
+  </dialog>
+
+  <dialog id="export" aria-labelledby="export-title">
+    <h2 id="export-title">Export MP4</h2>
+    <div class="form-grid">
+      <label for="x-range">Range</label>
+      <select id="x-range">
+        <option value="all">Whole history</option>
+        <option value="from">From the current commit to the end</option>
+      </select>
+      <label for="x-res">Resolution</label>
+      <select id="x-res">
+        <option value="480">480p (854x480)</option>
+        <option value="720" selected>720p (1280x720)</option>
+        <option value="1080">1080p (1920x1080)</option>
+      </select>
+      <label for="x-fps">Frame rate</label>
+      <select id="x-fps">
+        <option value="30" selected>30 fps</option>
+        <option value="60">60 fps</option>
+      </select>
+      <label for="x-pace">Commits per second</label>
+      <input id="x-pace" type="number" min="0.01" step="any" inputmode="decimal">
+    </div>
+    <label class="check"><input id="x-hud" type="checkbox" checked> Include overlay: date, commit message and authors</label>
+    <p id="x-summary" class="hint"></p>
+    <p class="hint">Uses the current theme. Hidden authors stay hidden. Everything is rendered and encoded in this browser; nothing is uploaded.</p>
+    <p class="hint"><strong>Keep this tab in front while exporting.</strong> Browsers slow down or pause background tabs.</p>
+    <p id="x-motion" class="hint" hidden>Your system asks for reduced motion. The video is still animated, because you asked for a video; nothing moves on this page while it is made.</p>
+    <p id="x-warn" class="warn" hidden></p>
+    <div id="x-progress" hidden>
+      <progress id="x-bar" max="100" value="0" aria-label="Export progress"></progress>
+      <div id="x-ptext" class="hint"></div>
+    </div>
+    <p id="x-status" role="status" aria-live="polite"></p>
+    <div class="dialog-actions">
+      <button id="x-start" type="button" class="btn primary">Start export</button>
+      <button id="x-cancel" type="button" class="btn" hidden>Cancel export</button>
+      <button id="x-save" type="button" class="btn primary" hidden>Save MP4</button>
+      <button id="x-close" type="button" class="btn">Close</button>
+    </div>
+  </dialog>
+</body>
+</html>

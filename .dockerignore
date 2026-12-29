@@ -1,0 +1,23 @@
+# Only pyproject.toml, uv.lock, README.md, LICENSE, NOTICE, .python-version, src/ and web/ are needed.
+.git
+.gitignore
+.claude
+.env
+.env.*
+data
+web/data
+.venv
+**/__pycache__
+**/*.pyc
+.mypy_cache
+.pytest_cache
+.ruff_cache
+dist
+tests
+web/test
+web/package.json
+web/README.md
+Dockerfile
+.dockerignore
+docker-compose*.yml
+DEPLOY.md

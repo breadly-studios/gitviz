@@ -1,0 +1,9 @@
+{
+  "name": "gitviz-viewer",
+  "private": true,
+  "type": "module",
+  "description": "In-browser git history viewer. No dependencies.",
+  "scripts": {
+    "test": "node --test"
+  }
+}
