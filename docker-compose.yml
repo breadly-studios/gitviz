@@ -4,7 +4,7 @@ services:
     build:
       context: .
       target: extract
-    image: gitviz-extract:0.9.2
+    image: gitviz-extract:0.9.4
     pull_policy: build
     restart: unless-stopped
     # Anyone who can push or open the page can cause log lines, so the log has a limit.
@@ -30,7 +30,7 @@ services:
       - ${DATA_DIR:-./data}/gitviz:/data
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=64m
     mem_limit: 2g
     pids_limit: 200
     cap_drop:
@@ -42,7 +42,7 @@ services:
     build:
       context: .
       target: web
-    image: gitviz-web:0.9.2
+    image: gitviz-web:0.9.4
     pull_policy: build
     restart: unless-stopped
     # Anyone who can push or open the page can cause log lines, so the log has a limit.
@@ -68,7 +68,7 @@ services:
       - ${DATA_DIR:-./data}/gitviz/out:/app/web/data:ro
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=64m
     # git reads histories written by strangers; gitviz limits
     # their size itself, and this is the backstop.
     mem_limit: 1g

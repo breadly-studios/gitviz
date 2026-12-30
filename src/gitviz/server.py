@@ -90,28 +90,43 @@ def recent_commits(doc: Mapping[str, Any], now: float) -> Recent:
     )
 
 
+def _shares(counts: Mapping[str, int], total: int) -> dict[str, int]:
+    """Divide ``total`` evenly. What a small repository doesn't need goes to the larger ones."""
+    shares: dict[str, int] = {}
+    ordered = sorted(counts.items(), key=lambda item: item[1])
+    for i, (name, count) in enumerate(ordered):
+        shares[name] = min(count, total // (len(ordered) - i))
+        total -= shares[name]
+    return shares
+
+
 def keep_newest(
     repos: Mapping[str, Recent], now: float, max_commits: int = MAX_SERVER_COMMITS
 ) -> dict[str, Recent]:
-    """The most recent commits of all repositories together. The rest would not be shown."""
+    """The most recent commits of each repository, as many as fit for all of them together.
+
+    Each gets the same share, so a very busy one does not push out the others.
+    """
     if sum(len(r.commits) for r in repos.values()) <= max_commits:
         return dict(repos)
-
-    def rank(commit: RecentCommit) -> tuple[bool, int]:
-        # One that cannot be shown yet must not push out one that can.
-        return (commit.time <= now, commit.time)
-
-    ranked = sorted(
-        ((name, c) for name, recent in repos.items() for c in recent.commits),
-        key=lambda item: rank(item[1]),
+    past = {name: sum(c.time <= now for c in r.commits) for name, r in repos.items()}
+    shown = _shares(past, max_commits)
+    # One that cannot be shown yet must not push out one that can.
+    ahead = _shares(
+        {name: len(r.commits) - past[name] for name, r in repos.items()},
+        max_commits - sum(shown.values()),
     )
-    kept = {name: Recent([], recent.left_out) for name, recent in repos.items()}
-    for name, commit in ranked[:-max_commits]:
-        if commit.time <= now:
-            kept[name].left_out = max(commit.time, kept[name].left_out or commit.time)
-    chosen = {id(c) for _, c in ranked[-max_commits:]}
+    kept: dict[str, Recent] = {}
     for name, recent in repos.items():
-        kept[name].commits = [c for c in recent.commits if id(c) in chosen]
+        # Stable, so of two at the same time the one behind its parents counts as newer.
+        ranked = sorted(recent.commits, key=lambda c: c.time)
+        split = past[name]
+        first = split - shown[name]
+        chosen = {id(c) for c in ranked[first : split + ahead[name]]}
+        left_out = recent.left_out
+        if first:
+            left_out = max(ranked[first - 1].time, left_out or ranked[first - 1].time)
+        kept[name] = Recent([c for c in recent.commits if id(c) in chosen], left_out)
     return kept
 
 

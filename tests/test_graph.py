@@ -235,3 +235,15 @@ def test_branch_names_have_a_limit() -> None:
     nodes = [Node("a", [], 1, "Ann", "Work"), Node("b", ["a"], 2, "Ann", "Work")]
     branches, _ = assign_branches(nodes, {"main": "a", f"{long}1": "b"}, "main")
     assert len(branches[1].name) == 200
+
+
+def test_only_the_newest_of_very_many_branches(
+    repo: GitRepo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo.commit("first", when=BASE_TIME - 100, allow_empty=True)
+    for i in range(5):
+        repo.git("switch", "-q", "-C", f"side{i}", "main")
+        repo.commit(f"{i}", when=BASE_TIME + i * 100, allow_empty=True)
+    monkeypatch.setattr(graph, "MAX_BRANCHES", 2)
+    doc = extract(repo.path, "main")
+    assert {b["name"] for b in doc["graph"]["branches"]} == {"main", "side3", "side4"}

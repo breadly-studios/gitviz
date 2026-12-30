@@ -106,6 +106,7 @@ def test_git_gets_no_secrets_or_user_config(monkeypatch: pytest.MonkeyPatch) -> 
     assert "GIT_SSH_COMMAND" not in env
     assert env["GIT_ALLOW_PROTOCOL"] == "https"
     assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+    assert env["HOME"] == env["XDG_CONFIG_HOME"] == os.devnull
 
 
 @pytest.mark.parametrize(

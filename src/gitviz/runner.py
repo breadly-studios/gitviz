@@ -18,6 +18,7 @@ See DEPLOY.md for every environment variable.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import http.client
 import json
@@ -63,8 +64,17 @@ from gitviz.fetch import (
     MAX_CHANGES,
     MAX_LOG_BYTES,
     MAX_MAILMAP_BYTES,
+    check_size,
 )
-from gitviz.gitcmd import GitError, GitTimeoutError, run_capped
+from gitviz.gitcmd import (
+    MAX_OUTPUT_BYTES,
+    GitDiskFullError,
+    GitError,
+    GitTimeoutError,
+    GitTooLargeError,
+    run_capped,
+)
+from gitviz.logs import LogFormatter
 from gitviz.server import Recent, build_server, keep_newest, recent_commits
 
 log = logging.getLogger("gitviz.runner")
@@ -99,6 +109,15 @@ LIST_TIMEOUT = 30
 LIST_PAGE_SIZE = 50  # the most that Forgejo returns by default
 MAX_LIST_PAGES = 200  # together at most as many as the viewer accepts in index.json
 MAX_LIST_BYTES = 16 * 1024 * 1024
+# Limits for one repository, far above what a large project needs, and for the disk.
+MAX_REFS_BYTES = 16 * 1024 * 1024
+MAX_CLONE_BYTES = 5 * 1024**3
+MIN_FREE_BYTES = 512 * 1024**2
+MAX_GIT_MEMORY = 1024**3  # of each git process
+MAX_PACKS = 50  # every fetch adds one; git reads slowly from very many
+# A repository that took too long or was too large is tried again after two intervals, then
+# four and so on, but at least this often, and at once when its branches change.
+MAX_PAUSE = 24 * 3600
 
 # Repository and owner names become path components and URL segments, so only allow a
 # conservative set. "index" is reserved for index.json.
@@ -132,6 +151,14 @@ class RunnerTimeoutError(RunnerError):
     """git needed more time than it was given."""
 
 
+class RunnerTooLargeError(RunnerError):
+    """The clone or git's answer went over a limit."""
+
+
+class DiskFullError(RunnerError):
+    """Too little space is left to write anything more."""
+
+
 class ListError(Exception):
     """The server's list of repositories could not be read."""
 
@@ -148,11 +175,15 @@ class Repo:
 class State:
     """What earlier cycles found out, so that an unchanged repository costs one request."""
 
-    refs: dict[str, str] = field(default_factory=dict)
+    refs: dict[str, str] = field(default_factory=dict)  # as hashes
     entries: dict[str, dict[str, Any]] = field(default_factory=dict)
     recent: dict[str, Recent] = field(default_factory=dict)
     # Refs at which a clone was last replaced, so that this happens once and not every cycle.
     replaced: dict[str, str] = field(default_factory=dict)
+    # Refs that took too long or were too large, how often, and when to try them again.
+    paused: dict[str, tuple[str, int, float]] = field(default_factory=dict)
+    # Number of packs at which a clone that could not be tidied is tried again.
+    tidy_at: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -388,6 +419,11 @@ def list_repos(cfg: Config) -> list[Repo]:
             if cfg.owner is not None and owner.lower() != cfg.owner.lower():
                 continue
             repo = Repo(file_name(path), path, path, mirror=item.get("mirror") is True)
+            other = found.get(repo.name)
+            if other and other[1].path.lower() != path.lower():
+                # Almost impossible by chance. The older repository keeps the file.
+                log.warning("skipping %s: %s has the same file name", path, other[1].path)
+                continue
             found[repo.name] = (str(item.get("updated_at", "")), repo)
         if not items or (total is not None and seen >= total):
             break
@@ -416,12 +452,22 @@ def remove_others(cfg: Config, repos: Sequence[Repo]) -> None:
 # --- git --------------------------------------------------------------------
 
 
+def git_protocol(base_url: str) -> str:
+    """What git calls the ways to reach ``base_url``."""
+    scheme, sep, _ = base_url.partition("://")
+    if sep:
+        # The proxy in front of the server may send http on to https.
+        return "http:https" if scheme.lower() == "http" else scheme.lower()
+    return "ssh" if ":" in base_url.partition("/")[0] else "file"
+
+
 def git_env(cfg: Config) -> dict[str, str]:
     """Environment for git clone and fetch. The token travels only in GITVIZ_FORGEJO_TOKEN."""
     env = {k: v for k, v in os.environ.items() if k not in {ENV_TOKEN, ENV_USERNAME}}
     for key in ("GIT_ASKPASS", "SSH_ASKPASS"):
         env.pop(key, None)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_ALLOW_PROTOCOL"] = git_protocol(cfg.base_url)
     if cfg.token:
         env[ENV_TOKEN] = cfg.token
         env[ENV_USERNAME] = cfg.git_username
@@ -435,15 +481,63 @@ def git_env(cfg: Config) -> dict[str, str]:
     return env
 
 
-def run_git(cfg: Config, args: Sequence[str]) -> bytes:
-    cmd = [cfg.git, *args]
+def network_options(cfg: Config) -> list[str]:
+    # What is left running after git has ended would have no limit.
+    options = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+    if not cfg.repos:
+        # The server has just listed the current names. A name in GITVIZ_REPOS may be an old
+        # one, which the server answers with a redirect to the new one.
+        options += ["-c", "http.followRedirects=false"]
+    return options
+
+
+def check_disk(cfg: Config) -> None:
+    if shutil.disk_usage(cfg.data_dir).free < MIN_FREE_BYTES:
+        raise DiskFullError(
+            f"less than {MIN_FREE_BYTES >> 20} MB are free in {cfg.data_dir}, so nothing is written"
+        )
+
+
+def run_git(
+    cfg: Config,
+    args: Sequence[str],
+    *,
+    folder: Path | None = None,
+    max_size: int | None = None,
+    max_bytes: int = MAX_OUTPUT_BYTES,
+) -> bytes:
+    """Run git. ``folder`` is the clone that it writes to, which is watched."""
+    cmd = [cfg.git, *network_options(cfg), *args]
+
+    def check() -> None:
+        if folder is None:
+            return
+        check_size(folder, max_size or MAX_CLONE_BYTES)
+        try:
+            check_disk(cfg)
+        except DiskFullError as err:
+            raise GitDiskFullError(str(err)) from err
+
     log.debug("running %s", cmd)
     try:
         # Unlike subprocess.run, this also kills the helpers of a git that times out. They
         # would wait for a server that hangs forever, and add up until no process can start.
-        return run_capped(cmd, env=git_env(cfg), timeout=cfg.git_timeout)
+        out = run_capped(
+            cmd,
+            env=git_env(cfg),
+            timeout=cfg.git_timeout,
+            max_bytes=max_bytes,
+            max_memory=MAX_GIT_MEMORY,
+            check=check,
+        )
+        check()  # git may have been done before the first look
+        return out
     except GitTimeoutError as err:
         raise RunnerTimeoutError(f"git {args[-3:]}: {err}") from err
+    except GitTooLargeError as err:
+        raise RunnerTooLargeError(f"git {args[-3:]}: {err}") from err
+    except GitDiskFullError as err:
+        raise DiskFullError(str(err)) from err
     except GitError as err:
         raise RunnerError(f"git: {err}") from err
 
@@ -459,8 +553,37 @@ def _remove_tree(path: Path) -> None:
 
 def remote_refs(cfg: Config, repo: Repo) -> str:
     """The server's branches and default branch. Any push to a branch changes this text."""
-    out = run_git(cfg, ["ls-remote", "--symref", "--", cfg.repo_url(repo), "HEAD", "refs/heads/*"])
+    ls_remote = ["ls-remote", "--symref", "--", cfg.repo_url(repo), "HEAD", "refs/heads/*"]
+    out = run_git(cfg, ls_remote, max_bytes=MAX_REFS_BYTES)
     return out.decode("utf-8", errors="replace")
+
+
+def remove_partial_packs(mirror: Path) -> None:
+    """Delete what a git that was killed had received so far. No other git may be running."""
+    pack = mirror / "objects" / "pack"
+    for path in (*pack.glob("tmp_*"), *pack.glob(".tmp-*")):
+        with contextlib.suppress(OSError):
+            path.unlink()
+    for path in (mirror / "objects").glob("tmp_objdir-*"):
+        _remove_tree(path)
+
+
+def tidy(cfg: Config, repo: Repo, state: State) -> None:
+    """Put many small packs into one, which git would otherwise do unwatched."""
+    mirror = cfg.repos_dir / f"{repo.name}.git"
+    packs = sum(1 for _ in (mirror / "objects" / "pack").glob("*.pack"))
+    if packs <= max(MAX_PACKS, state.tidy_at.get(repo.name, 0)):
+        return
+    touch_heartbeat(cfg.data_dir)
+    state.tidy_at[repo.name] = packs + MAX_PACKS
+    try:
+        # The old packs stay until the new one is complete.
+        gc = ["-C", str(mirror), "gc", "--quiet", "--force"]
+        run_git(cfg, gc, folder=mirror, max_size=3 * MAX_CLONE_BYTES)
+        del state.tidy_at[repo.name]
+    except RunnerError as err:
+        log.warning("could not tidy %s: %s", mirror.name, err)
+        remove_partial_packs(mirror)
 
 
 def sync_mirror(cfg: Config, repo: Repo, refs: str, fresh: bool = False) -> Path:
@@ -475,7 +598,13 @@ def sync_mirror(cfg: Config, repo: Repo, refs: str, fresh: bool = False) -> Path
         git = ["-C", str(mirror)]
         run_git(cfg, [*git, "remote", "set-url", "origin", url])
         branches = "+refs/heads/*:refs/heads/*"
-        run_git(cfg, [*git, "fetch", "--prune", "--no-tags", "--quiet", "origin", branches])
+        fetch = [*git, "fetch", "--prune", "--no-tags", "--quiet", "origin", branches]
+        remove_partial_packs(mirror)  # of a runner that was killed
+        try:
+            run_git(cfg, fetch, folder=mirror)
+        except RunnerError:
+            remove_partial_packs(mirror)
+            raise
         default = re.search(r"^ref: (refs/heads/\S+)\tHEAD$", refs, re.MULTILINE)
         if default:  # it may have been changed on the server since the clone
             run_git(cfg, [*git, "symbolic-ref", "HEAD", default.group(1)])
@@ -486,7 +615,7 @@ def sync_mirror(cfg: Config, repo: Repo, refs: str, fresh: bool = False) -> Path
     log.info("cloning %s", url)
     clone = ["clone", "--bare", "--no-tags", "--filter=blob:none", "--quiet", "--", url, str(tmp)]
     try:
-        run_git(cfg, clone)
+        run_git(cfg, clone, folder=tmp)
         _remove_tree(mirror)
         tmp.rename(mirror)
     finally:
@@ -501,13 +630,21 @@ def reading_env(cfg: Config, mirror: Path) -> dict[str, str]:
     The clone has no file contents, but git looks up author names in ``HEAD:.mailmap``.
     Download that, or tell git to do without it: git log fails otherwise.
     """
-    cmd = [cfg.git, "-C", str(mirror), "cat-file", "blob", "HEAD:.mailmap"]
+    cmd = [cfg.git, *network_options(cfg), "-C", str(mirror), "cat-file", "blob", "HEAD:.mailmap"]
     env = {k: v for k, v in os.environ.items() if k not in {ENV_TOKEN, ENV_USERNAME}}
     env["GIT_NO_LAZY_FETCH"] = "1"
     try:
-        run_capped(cmd, env=git_env(cfg), timeout=MAILMAP_TIMEOUT, max_bytes=MAX_MAILMAP_BYTES)
+        run_capped(
+            cmd,
+            env=git_env(cfg),
+            timeout=MAILMAP_TIMEOUT,
+            max_bytes=MAX_MAILMAP_BYTES,
+            max_memory=MAX_GIT_MEMORY,
+            check=lambda: check_size(mirror, MAX_CLONE_BYTES),
+        )
     except GitError as err:
         log.debug("reading without a mailmap: %s", err)  # most repositories have none
+        remove_partial_packs(mirror)
         env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="mailmap.blob", GIT_CONFIG_VALUE_0="")
     return env
 
@@ -533,6 +670,7 @@ def read_history(cfg: Config, mirror: Path) -> Document:
                 timeout=cfg.git_timeout,
                 max_bytes=MAX_LOG_BYTES,
                 max_changes=MAX_CHANGES,
+                max_memory=MAX_GIT_MEMORY,
             )
         except HistoryTooLargeError as err:
             if limit < 100:
@@ -545,29 +683,55 @@ def process_repo(cfg: Config, repo: Repo, state: State) -> bool:
     """Bring the JSON of ``repo`` up to date. False if there was nothing to do."""
     out = cfg.out_dir / f"{repo.name}.json"
     refs = remote_refs(cfg, repo)
+    digest = hashlib.sha256(refs.encode()).hexdigest()
     # A date such as "1 year ago" selects other commits every day.
     fixed = cfg.since is None and cfg.until is None
-    if fixed and state.refs.get(repo.name) == refs and out.is_file():
+    if fixed and state.refs.get(repo.name) == digest and out.is_file():
         log.debug("%s has not changed", repo.path)
         return False
+    paused, times, until = state.paused.get(repo.name, ("", 0, 0.0))
+    if paused != digest:
+        times = 0
+    elif time.monotonic() < until:
+        log.info("%s is paused, because it took too long or was too large", repo.path)
+        return False
+    check_disk(cfg)
+    try:
+        doc = read_repo(cfg, repo, state, refs, digest)
+        doc["repo"] = repo.title or repo.name
+        write_json(doc, out)
+    except (RunnerTimeoutError, RunnerTooLargeError, HistoryTooSlowError, HistoryTooLargeError):
+        pause = min(cfg.interval * 2 ** min(times + 1, 20), max(MAX_PAUSE, cfg.interval))
+        # A little less, so that it is the cycle at that time and not the one after it.
+        state.paused[repo.name] = (digest, times + 1, time.monotonic() + pause - cfg.interval / 2)
+        raise
+    state.paused.pop(repo.name, None)
+    remember(repo, doc, state)
+    state.refs[repo.name] = digest
+    log.info("wrote %s (%d commits)", out, len(doc["commits"]))
+    tidy(cfg, repo, state)
+    return True
+
+
+def read_repo(cfg: Config, repo: Repo, state: State, refs: str, digest: str) -> Document:
+    """The history of ``repo`` as it is on the server now."""
     had_clone = (cfg.repos_dir / f"{repo.name}.git").is_dir()
     try:
-        doc = read_history(cfg, sync_mirror(cfg, repo, refs))
+        return read_history(cfg, sync_mirror(cfg, repo, refs))
     except (RunnerError, ExtractError) as err:
-        slow = isinstance(err, RunnerTimeoutError | HistoryTooSlowError | HistoryTooLargeError)
-        if not had_clone or slow or state.replaced.get(repo.name) == refs:
+        slow = isinstance(
+            err,
+            RunnerTimeoutError | DiskFullError | HistoryTooSlowError | HistoryTooLargeError,
+        )
+        if not had_clone or slow or state.replaced.get(repo.name) == digest:
             raise
         # The server just answered, so the clone may be damaged: a git that was killed leaves
         # lock files or half-written objects behind, and those never go away by themselves.
+        # One that is too large may hold much that is no longer needed.
         log.warning("%s: %s; cloning it again", repo.path, err)
-        state.replaced[repo.name] = refs
-        doc = read_history(cfg, sync_mirror(cfg, repo, refs, fresh=True))
-    doc["repo"] = repo.title or repo.name
-    write_json(doc, out)
-    remember(repo, doc, state)
-    state.refs[repo.name] = refs
-    log.info("wrote %s (%d commits)", out, len(doc["commits"]))
-    return True
+        check_disk(cfg)
+        state.replaced[repo.name] = digest
+        return read_history(cfg, sync_mirror(cfg, repo, refs, fresh=True))
 
 
 def summarize(repo: Repo, doc: Mapping[str, Any]) -> dict[str, Any]:
@@ -644,6 +808,8 @@ def run_cycle(cfg: Config, stop: threading.Event, state: State | None = None) ->
         state.entries = {name: e for name, e in state.entries.items() if name in names}
         state.refs = {name: r for name, r in state.refs.items() if name in names}
         state.replaced = {name: r for name, r in state.replaced.items() if name in names}
+        state.paused = {name: p for name, p in state.paused.items() if name in names}
+        state.tidy_at = {name: n for name, n in state.tidy_at.items() if name in names}
     failed: list[str] = []
     for repo in repos:
         if stop.is_set():
@@ -696,6 +862,10 @@ def run(cfg: Config, stop: threading.Event) -> int:
         else:
             if failed:
                 log.warning("cycle finished, %d failed: %s", len(failed), ", ".join(failed))
+            elif state.paused:
+                log.info(
+                    "cycle finished, %d paused: %s", len(state.paused), ", ".join(state.paused)
+                )
             else:
                 log.info("cycle finished, everything is up to date")
             if cfg.run_once:
@@ -728,7 +898,7 @@ def _setup_logging(env: Mapping[str, str]) -> tuple[logging.Logger, logging.Hand
     pkg_logger = logging.getLogger("gitviz")
     saved = (pkg_logger.level, pkg_logger.propagate)
     handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.setFormatter(LogFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     pkg_logger.addHandler(handler)
     pkg_logger.setLevel(level)
     pkg_logger.propagate = False

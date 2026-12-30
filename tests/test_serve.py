@@ -265,3 +265,53 @@ def test_any_host_name_works_unless_configured(port: int) -> None:
     assert b" 200 " in answer.splitlines()[0]
     with pytest.raises(serve.ConfigError, match="GITVIZ_ALLOWED_HOSTS"):
         serve._allowed_hosts({"GITVIZ_ALLOWED_HOSTS": "http://gitviz.example.org"})
+
+
+def test_only_paths_are_accepted(port: int) -> None:
+    for target in (b"http://other.invalid/", b"index.html", b"*"):
+        assert b" 400 " in raw_request(port, b"GET %b HTTP/1.1\r\n\r\n" % target)
+
+
+def test_size_of_a_request_is_limited(port: int) -> None:
+    def headers(count: int) -> bytes:
+        lines = b"".join(b"X-%d: %b\r\n" % (i, b"x" * 3900) for i in range(count))
+        return b"GET / HTTP/1.1\r\n" + lines + b"\r\n"
+
+    assert b" 200 " in raw_request(port, headers(10))
+    with contextlib.suppress(ConnectionError):  # what is unread may reset the connection
+        assert b" 431 " in raw_request(port, headers(60))
+
+
+def test_response_that_is_taken_slowly_is_dropped(
+    port: int, web_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (web_root / "big.json").write_bytes(bytes(30_000_000))
+    assert len(request(port, "/big.json")[2]) == 30_000_000
+    monkeypatch.setattr(serve, "RESPONSE_TIMEOUT", 0.3)
+    monkeypatch.setattr(serve, "MIN_SPEED", 1e9)
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(b"GET /big.json HTTP/1.1\r\n\r\n")
+        time.sleep(0.6)
+        got = 0
+        with contextlib.suppress(ConnectionError):
+            while part := sock.recv(65536):
+                got += len(part)
+    assert 0 < got < 30_000_000
+
+
+def test_listens_only_locally_and_warns_without_names(
+    web_root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[str] = []
+
+    class Stopped(serve.Server):
+        def serve_forever(self, poll_interval: float = 0.5) -> None:
+            seen.append(str(self.server_address[0]))
+
+    monkeypatch.setattr(serve, "Server", Stopped)
+    env = {"GITVIZ_WEB_ROOT": str(web_root), "GITVIZ_PORT": "0"}
+    assert serve.main([], env) == 0
+    assert "GITVIZ_ALLOWED_HOSTS is empty" in capsys.readouterr().out
+    assert serve.main([], {**env, "GITVIZ_ALLOWED_HOSTS": "git.example.invalid"}) == 0
+    assert "GITVIZ_ALLOWED_HOSTS" not in capsys.readouterr().out
+    assert seen == ["127.0.0.1", "127.0.0.1"]

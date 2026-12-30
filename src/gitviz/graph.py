@@ -29,6 +29,7 @@ GRAPH_FORMAT = "%H%x1f%P%x1f%at%x1f%ct%x1f%aN%n%B"
 GRAPH_FIELDS = 5
 MAX_BRANCH_NAME = 80  # of a branch that is gone
 MAX_SUBJECT = 4096
+MAX_BRANCHES = 10_000  # of one repository; the newest are kept
 UNNAMED_BRANCH = "merged branch"
 
 # When two branches share commits, the one that usually lives longest gets them.
@@ -197,20 +198,20 @@ def read_tips(
     env: Mapping[str, str] | None,
     timeout: float | None,
     max_bytes: int = MAX_OUTPUT_BYTES,
+    max_memory: int | None = None,
 ) -> tuple[dict[str, str], str]:
     """Branch name to tip commit, plus the name of the branch that ``ref`` stands for."""
-    out = run_capped(
-        [
-            *_git(repo, git),
-            "for-each-ref",
-            "--format=%(objectname) %(symref) %(refname)",
-            "refs/heads",
-            "refs/remotes/origin",
-        ],
-        env=env,
-        timeout=timeout,
-        max_bytes=max_bytes,
-    )
+
+    def run(*args: str) -> bytes:
+        cmd = [*_git(repo, git), *args]
+        return run_capped(cmd, env=env, timeout=timeout, max_bytes=max_bytes, max_memory=max_memory)
+
+    refs = ["for-each-ref", "--format=%(objectname) %(symref) %(refname)"]
+    where = ["refs/heads", "refs/remotes/origin"]
+    out = run(*refs, *where)
+    if out.count(b"\n") > MAX_BRANCHES:
+        log.warning("%s has too many branches, using the %d newest", repo.name, MAX_BRANCHES)
+        out = run(*refs, "--sort=-committerdate", f"--count={MAX_BRANCHES}", *where)
     local: dict[str, str] = {}
     remote: dict[str, str] = {}
     # Not splitlines(): a branch name may contain U+0085 or U+2028, which it splits at.
@@ -225,27 +226,15 @@ def read_tips(
         else:
             remote[refname.removeprefix("refs/remotes/origin/")] = sha
     tips = {**remote, **local}
-    ref_sha = (
-        run_capped(
-            [*_git(repo, git), "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
-            env=env,
-            timeout=timeout,
-        )
-        .decode()
-        .strip()
-    )
+    ref_sha = run("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     name = ref
     if ref == "HEAD":
         try:
-            out = run_capped(
-                [*_git(repo, git), "symbolic-ref", "--short", "-q", "HEAD"],
-                env=env,
-                timeout=timeout,
-            )
+            out = run("symbolic-ref", "--short", "-q", "HEAD")
             name = out.decode("utf-8", errors="replace").strip() or ref
         except GitError:
             log.debug("HEAD of %s is detached", repo)
-    tips[name] = ref_sha
+    tips[name] = ref_sha.decode().strip()
     return tips, name
 
 
@@ -261,6 +250,7 @@ def read_nodes(
     env: Mapping[str, str] | None,
     timeout: float | None,
     max_bytes: int = MAX_OUTPUT_BYTES,
+    max_memory: int | None = None,
 ) -> list[Node]:
     """Read the commits of all branches, parents first.
 
@@ -280,7 +270,14 @@ def read_nodes(
         # Object names only, through stdin: thousands of branches would not fit in an argv.
         stdin = "".join(f"{sha}\n" for sha in dict.fromkeys(shas)).encode()
         full = cmd if limit is None else [*cmd, f"--max-count={limit}"]
-        out = run_capped(full, env=env, timeout=timeout, stdin=stdin, max_bytes=max_bytes)
+        out = run_capped(
+            full,
+            env=env,
+            timeout=timeout,
+            stdin=stdin,
+            max_bytes=max_bytes,
+            max_memory=max_memory,
+        )
         return [record for record in out.split(b"\0") if record]
 
     records = read(tips.values(), max_commits)

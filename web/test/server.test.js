@@ -163,3 +163,19 @@ test("the video of the server counts repositories and shows the hour", () => {
   assert.match(all, /2026-01-0\d \d\d:\d\d/);
   assert.doesNotMatch(all, /files/);
 });
+
+test("a repository with very many branches gets a limited number of discs", () => {
+  const d = make();
+  const first = d.commits.length;
+  for (let i = 0; i < 250; i++) {
+    d.repos[2].branches.push(branch(`b${i}`));
+    d.commits.push({ t: NOW - 4 * H + i, a: 0, r: 2, b: i + 1, msg: `Work ${i}` });
+  }
+  const { commits, server } = serverHistory(d, 7);
+  const dirs = commits.filter((c) => c.where.startsWith("games/chess")).map((c) => pathOf(c).split("/").slice(0, 3).join("/"));
+  assert.equal(new Set(dirs).size, 201);
+  assert.equal(dirs.at(-1), "games/chess/250", "the newest have their own");
+  assert.equal(pathOf(commits[first]).split("/")[2], "more");
+  assert.equal(server.names.label("games/chess/more"), "more branches");
+  assert.match(commits[first].where, /b0$/, "a star still says its branch");
+});

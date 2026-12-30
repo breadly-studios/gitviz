@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from functools import partial
+from http.client import HTTPException
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from io import BufferedReader, BytesIO, RawIOBase
 from ipaddress import ip_address
@@ -56,6 +57,7 @@ from gitviz.fetch import (
     Limits,
     parse_hosts,
 )
+from gitviz.logs import LogFormatter, escape
 
 log = logging.getLogger("gitviz.serve")
 
@@ -71,19 +73,19 @@ ENV_FETCH_TIMEOUT = "GITVIZ_FETCH_TIMEOUT"
 ENV_FETCH_MAX_MB = "GITVIZ_FETCH_MAX_MB"
 ENV_FETCH_MAX_COMMITS = "GITVIZ_FETCH_MAX_COMMITS"
 ENV_FETCH_KEEP = "GITVIZ_FETCH_KEEP"
-DEFAULT_HOST = "0.0.0.0"  # inside the container; the host decides what is published
+DEFAULT_HOST = "127.0.0.1"  # the image listens on all addresses; its host decides what is published
 DEFAULT_PORT = 8080
 DEFAULT_WEB_ROOT = "/app/web"
 HEALTH_TIMEOUT = 5.0
 MAX_BODY = 4096
+MAX_REQUEST = 128 * 1024  # bytes of a whole request; a browser's is below 10 kB
 REQUEST_TIMEOUT = 30.0  # seconds to send a whole request, however slowly it trickles in
+# A response may take this long, and longer if at least so many bytes per second arrive.
+RESPONSE_TIMEOUT = 60.0
+MIN_SPEED = 32 * 1024
+MAX_RESPONSE_TIME = 3600.0
+_COPY_BYTES = 64 * 1024
 MAX_CONNECTIONS = 64  # each takes a thread, and git needs some of the container's processes
-
-# Same escaping as the stdlib's BaseHTTPRequestHandler: C0, DEL and C1 characters become
-# \xNN and a backslash is doubled, so log lines stay unambiguous.
-_CONTROL_CHAR_TABLE = str.maketrans(
-    {c: f"\\x{c:02x}" for c in (*range(0x20), *range(0x7F, 0xA0))} | {ord("\\"): "\\\\"}
-)
 
 
 class ConfigError(Exception):
@@ -91,11 +93,15 @@ class ConfigError(Exception):
 
 
 class _DeadlineReader(RawIOBase):
-    """Reads a socket until a deadline. A socket's own timeout starts again at every byte."""
+    """Reads one request from a socket, with a limit on its time and size.
+
+    A socket's own timeout starts again at every byte, and http.server only limits each line.
+    """
 
     def __init__(self, sock: socket.socket, seconds: float) -> None:
         self._sock = sock
         self._deadline = time.monotonic() + seconds
+        self._left = MAX_REQUEST
 
     def readable(self) -> bool:
         return True
@@ -104,10 +110,14 @@ class _DeadlineReader(RawIOBase):
         left = self._deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("the request took too long")
+        if self._left <= 0:
+            raise HTTPException("the request is too large")  # answered with 431
         before = self._sock.gettimeout()
         self._sock.settimeout(left)
         try:
-            return self._sock.recv_into(buffer)
+            size = self._sock.recv_into(buffer)
+            self._left -= size
+            return size
         finally:
             self._sock.settimeout(before)
 
@@ -153,6 +163,9 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             urlsplit(self.path)
         except ValueError:
+            self.send_error(400, "Bad request")
+            return False
+        if not self.path.startswith("/"):  # the form for proxies, which this is not
             self.send_error(400, "Bad request")
             return False
         if not self._host_allowed():
@@ -261,7 +274,7 @@ class Handler(SimpleHTTPRequestHandler):
             return 400, {"error": "Bad request."}
         try:
             body = json.loads(self.rfile.read(int(length)))
-        except (ValueError, RecursionError):
+        except (ValueError, RecursionError, HTTPException):
             return 400, {"error": "Bad request."}
         if not isinstance(body, dict) or not isinstance(body.get("url"), str):
             return 400, {"error": "Bad request."}
@@ -270,6 +283,17 @@ class Handler(SimpleHTTPRequestHandler):
         except FetchError as err:
             return 400, {"error": str(err)}
         return 202, job.public()
+
+    def copyfile(self, source: Any, outputfile: Any) -> None:
+        """Send a file, but not forever to someone who takes it very slowly."""
+        start = time.monotonic()
+        sent = 0
+        while chunk := source.read(_COPY_BYTES):
+            allowed = min(RESPONSE_TIMEOUT + sent / MIN_SPEED, MAX_RESPONSE_TIME)
+            if time.monotonic() - start > allowed:
+                raise TimeoutError("the response took too long")
+            outputfile.write(chunk)
+            sent += len(chunk)
 
     def list_directory(self, path: str | os.PathLike[str]) -> BytesIO | None:
         self.send_error(404, "File not found")
@@ -283,8 +307,8 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Escape control characters so a request cannot inject terminal escapes or fake lines.
-        message = (format % args).translate(_CONTROL_CHAR_TABLE)
+        # As in http.server, so that a real backslash differs from an escaped character.
+        message = escape((format % args).replace("\\", "\\\\"))
         log.info("%s %s", self.address_string(), message)
 
 
@@ -404,7 +428,7 @@ def _setup_logging(env: Mapping[str, str]) -> tuple[logging.Logger, logging.Hand
     pkg_logger = logging.getLogger("gitviz")
     saved = (pkg_logger.level, pkg_logger.propagate)
     handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    handler.setFormatter(LogFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     pkg_logger.addHandler(handler)
     pkg_logger.setLevel(level)
     pkg_logger.propagate = False
@@ -460,6 +484,11 @@ def main(argv: Sequence[str] | None = None, env: Mapping[str, str] | None = None
                 bound_port,
                 root,
             )
+            if not allowed_hosts:
+                log.warning(
+                    "%s is empty, so any name is accepted. Set it to the names of this page.",
+                    ENV_ALLOWED_HOSTS,
+                )
             server.serve_forever()
         finally:
             if fetcher:

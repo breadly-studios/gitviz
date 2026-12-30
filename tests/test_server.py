@@ -105,3 +105,18 @@ def test_commits_far_ahead_are_not_kept(repo: GitRepo) -> None:
     for entry, minutes in zip(doc["graph"]["commits"], (0, 30, 90), strict=True):
         entry["t"] = BASE_TIME + minutes * 60
     assert [c.message for c in recent_commits(doc, BASE_TIME).commits] == ["0", "30"]
+
+
+def test_a_busy_repository_leaves_room_for_the_others() -> None:
+    repos = {
+        "busy": Recent([commit(1 - i / 100, f"busy {i}") for i in range(50)]),
+        "old": Recent([commit(3 - i / 10, f"old {i}") for i in range(4)]),
+        "older": Recent([commit(5, "older")]),
+    }
+    kept = keep_newest(repos, NOW, max_commits=9)
+    assert {name: [c.message for c in r.commits] for name, r in kept.items()} == {
+        "busy": ["busy 46", "busy 47", "busy 48", "busy 49"],
+        "old": ["old 0", "old 1", "old 2", "old 3"],
+        "older": ["older"],
+    }
+    assert kept["old"].left_out is None

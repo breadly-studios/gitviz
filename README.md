@@ -45,6 +45,9 @@ uv sync
 uv run python -m gitviz.extract REPO_PATH -o OUT.json [--branch REF] [--since DATE] [--until DATE]
 ```
 
+This never contacts a server. In a partial clone, where git would download missing file contents,
+a renamed file is therefore only recognized when its content did not change.
+
 | Option | Environment variable | Default | Meaning |
 |---|---|---|---|
 | `REPO_PATH` | | (required) | Path to a git working tree or bare repository. |

@@ -38,6 +38,7 @@ from gitviz.graph import (
     read_nodes,
     read_tips,
 )
+from gitviz.logs import LogFormatter
 from gitviz.values import (
     ELLIPSIS,
     MAX_PATH_LEN,
@@ -352,13 +353,14 @@ def extract(
     timeout: float | None = None,
     max_bytes: int = MAX_OUTPUT_BYTES,
     max_changes: int | None = None,
+    max_memory: int | None = None,
 ) -> Document:
     """Read the history of ``ref`` and the graph of all branches in ``repo``.
 
     ``max_commits`` keeps only the most recent commits; the document then says so with
     ``truncated``. ``timeout`` (seconds) and ``max_bytes`` (of output) apply to each git
     command. ``max_changes`` limits the file changes of all commits together, because each
-    takes far more memory here than in git's output.
+    takes far more memory here than in git's output. ``max_memory`` applies to each git.
     """
     if not ref or ref.startswith("-"):
         raise ExtractError(f"invalid ref {ref!r}: must be non-empty and not start with '-'")
@@ -370,13 +372,13 @@ def extract(
     )
     log.debug("running %s", cmd)
     try:
-        raw = run_capped(cmd, env=env, timeout=timeout, max_bytes=max_bytes)
+        raw = run_capped(cmd, env=env, timeout=timeout, max_bytes=max_bytes, max_memory=max_memory)
         # Every change ends in at least two NULs, one after its status and one after its path.
         if max_changes is not None and raw.count(b"\0") > 2 * max_changes:
             raise HistoryTooLargeError(f"more than {max_changes} file changes")
         commits = parse_log(raw)
         del raw
-        tips, head = read_tips(repo, ref, git, env, timeout, max_bytes)
+        tips, head = read_tips(repo, ref, git, env, timeout, max_bytes, max_memory)
         nodes = read_nodes(
             repo,
             tips,
@@ -388,6 +390,7 @@ def extract(
             env=env,
             timeout=timeout,
             max_bytes=max_bytes,
+            max_memory=max_memory,
         )
     except GitTooLargeError as err:
         raise HistoryTooLargeError(f"git: {err}") from err
@@ -497,6 +500,32 @@ def _env(name: str, default: str | None = None) -> str | None:
     return value or default
 
 
+def offline(repo: Path, git: str) -> tuple[dict[str, str], bool]:
+    """Environment in which git never contacts a server, and whether file contents are missing.
+
+    A repository can say from where, and with which program, git gets what it lacks. Reading
+    one that somebody else made must not start that.
+    """
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+
+    def works(*args: str) -> bool:
+        try:
+            run_capped([git, "-C", str(repo), *args], env=env)
+        except GitError:
+            return False
+        return True
+
+    partial = works("config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
+    if partial and not works("cat-file", "-e", "HEAD:.mailmap"):
+        # git log would fail on a list of names that it knows of but doesn't have.
+        env |= {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "mailmap.blob",
+            "GIT_CONFIG_VALUE_0": "",
+        }
+    return env, partial
+
+
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m gitviz.extract",
@@ -526,7 +555,7 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 def _stderr_handler() -> logging.Handler:
     handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    handler.setFormatter(LogFormatter("%(levelname)s %(name)s: %(message)s"))
     return handler
 
 
@@ -543,7 +572,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         git = _env(ENV_GIT, DEFAULT_GIT) or DEFAULT_GIT
         try:
-            doc = extract(args.repo, args.branch, args.since, args.until, git=git)
+            env, partial = offline(args.repo, git)
+            doc = extract(
+                args.repo,
+                args.branch,
+                args.since,
+                args.until,
+                git=git,
+                exact_renames=partial,  # comparing contents needs all of them
+                env=env,
+            )
             write_json(doc, args.output, max_bytes=None)  # the caller's own repository
         except ExtractError as err:
             log.error("%s", err)

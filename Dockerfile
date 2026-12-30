@@ -33,6 +33,9 @@ RUN groupadd --system --gid "${APP_UID}" gitviz \
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+# Nothing is installed at run time, so pip is only something more to keep up to date.
+RUN python -m pip uninstall --yes --root-user-action=ignore pip \
+    && rm -rf /usr/local/lib/python3.*/ensurepip
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -52,7 +55,9 @@ CMD ["python", "-m", "gitviz.runner"]
 FROM base AS web
 COPY web/ /app/web/
 RUN mkdir /fetched && chown gitviz:gitviz /fetched
-ENV GITVIZ_WEB_ROOT=/app/web \
+# The container's address is reached only through the port that Docker publishes.
+ENV GITVIZ_HOST=0.0.0.0 \
+    GITVIZ_WEB_ROOT=/app/web \
     GITVIZ_FETCH_DIR=/fetched
 USER 10001:10001
 EXPOSE 8080

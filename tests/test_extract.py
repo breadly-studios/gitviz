@@ -525,3 +525,26 @@ def test_module_entry_point(repo: GitRepo, tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout == ""
     assert json.loads(out.read_text(encoding="utf-8"))["repo"] == "sample-repo"
+
+
+def test_command_line_never_contacts_a_server(repo: GitRepo, tmp_path: Path) -> None:
+    """A repository can name a program for that, which must not run."""
+    repo.write("a.txt", "a\n" * 50)
+    repo.write(".mailmap", "New Name <default@example.invalid>\n")
+    repo.commit("One")
+    repo.git("mv", "a.txt", "b.txt")
+    repo.write("b.txt", "a\n" * 50 + "b\n")
+    repo.commit("Two")
+    repo.git("config", "uploadpack.allowFilter", "true")
+    clone = tmp_path / "partial.git"
+    repo.git("clone", "-q", "--bare", "--filter=blob:none", repo.path.as_uri(), str(clone))
+    mark = tmp_path / "mark"
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\ntouch {mark}\n")
+    program.chmod(0o755)
+    repo.git("--git-dir", str(clone), "config", "remote.origin.url", f"ext::{program}")
+    repo.git("--git-dir", str(clone), "config", "protocol.ext.allow", "always")
+    out = tmp_path / "out.json"
+    assert main([str(clone), "-o", str(out)]) == 0
+    assert len(json.loads(out.read_text())["commits"]) == 2
+    assert not mark.exists()

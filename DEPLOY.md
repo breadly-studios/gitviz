@@ -192,6 +192,20 @@ location = /api/health {
 
 The last line is for Nginx Proxy Manager. With plain nginx, use the `proxy_pass` line of your site instead.
 
+## Limits
+
+These keep one unusual repository from using up the server. A repository that goes over one
+keeps its last history, and the log of the container says why.
+
+- A clone may have 5 GB, and one that is opened by URL `GITVIZ_FETCH_MAX_MB`.
+- With less than 512 MB free in the data folder, `extract` writes no new histories. It never
+  deletes any to make room.
+- Each git process may use 1 GB of memory in `extract` and 768 MB in `web`.
+- A repository that took too long or was too large is tried again after two intervals, then four
+  and so on, at least once a day, and at once when its branches change.
+- Of a repository with more than 10,000 branches, the newest ones are shown. In the view of the
+  whole server the 200 branches with the newest commits of a repository get a disc of their own.
+
 ## Security notes
 
 - The web viewer has **no authentication**. Anyone who can reach its proxy host can read
@@ -204,11 +218,22 @@ The last line is for Nginx Proxy Manager. With plain nginx, use the `proxy_pass`
   contacted, redirects are not followed, and no credentials are ever sent, so private
   repositories cannot be opened this way. The `web` container does not have the Forgejo
   token. Everyone who can reach the viewer sees the list of opened repositories.
+  About once a day, and when someone refreshes it, `web` asks the host whether each of them can
+  still be read without signing in. When the host says no twice, at least an hour apart, the
+  stored history is deleted. Hosts give the same answer for a private repository and a deleted
+  one, so both go. An outage, a rate limit, a redirect or any unclear answer never deletes
+  anything, and neither does taking a host off `GITVIZ_FETCH_HOSTS`: its histories stay and are
+  no longer checked. The repositories that `extract` reads are not part of this.
 - Listing your own Forgejo in `GITVIZ_FETCH_HOSTS` makes `web` connect to it on the LAN.
   That exposes only what Forgejo already shows without a login.
 - Author emails and commit hashes are never written to the JSON.
 - `GITVIZ_GIT_BASE_URL` should use `https://`. With `http://` and a token, the runner
   logs a warning because the token would travel unencrypted.
+- git in the image connects over HTTPS with a classical key exchange such as X25519, because
+  the TLS library of Debian 13 that it uses has no quantum-safe one yet.
+- Without `GITVIZ_ALLOWED_HOSTS`, `web` logs a warning at the start.
+- Outside the container, `python -m gitviz.serve` listens on `127.0.0.1` only. Set `GITVIZ_HOST`
+  for another address.
 
 ## Version
 

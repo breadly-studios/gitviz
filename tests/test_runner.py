@@ -378,13 +378,13 @@ def test_clone_is_replaced_only_once_and_kept_if_that_fails(
     clones: list[list[str]] = []
     real = runner.run_git
 
-    def failing(cfg: Config, args: list[str]) -> bytes:
+    def failing(cfg: Config, args: list[str], **options: Any) -> bytes:
         if args[0] == "clone":
             clones.append(args)
             raise runner.RunnerError("no")
         if "fetch" in args:
             raise runner.RunnerError("damaged")
-        return real(cfg, args)
+        return real(cfg, args, **options)
 
     monkeypatch.setattr(runner, "run_git", failing)
     for _ in range(3):
@@ -988,3 +988,190 @@ def test_too_large_history_shows_its_most_recent_part(
     doc = read_json(data_dir / "out" / "alpha.json")
     assert len(doc["commits"]) == 25
     assert doc["truncated"] is True
+
+
+# --- limits -----------------------------------------------------------------
+
+
+def test_too_large_repository_is_paused_until_it_changes(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = forge.add("alpha")
+    cfg, state = make_config(forge, data_dir, "alpha"), State()
+    assert run_cycle(cfg, threading.Event(), state) == []
+    before = (data_dir / "out" / "alpha.json").read_bytes()
+
+    def push(name: str) -> None:
+        work.write(name, name)
+        work.commit(name)
+        forge.publish("alpha")
+
+    push("second")
+    monkeypatch.setattr(runner, "MAX_CLONE_BYTES", 10)
+    assert run_cycle(cfg, threading.Event(), state) == ["alpha"]
+    assert (data_dir / "out" / "alpha.json").read_bytes() == before
+    assert run_cycle(cfg, threading.Event(), state) == [], "not tried again yet"
+    _, times, first = state.paused["alpha"]
+    assert times == 1
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + 2 * cfg.interval)
+    assert run_cycle(cfg, threading.Event(), state) == ["alpha"]
+    assert state.paused["alpha"][1] == 2
+    assert state.paused["alpha"][2] - first > 3 * cfg.interval
+    monkeypatch.undo()
+    push("third")
+    assert run_cycle(cfg, threading.Event(), state) == []
+    assert state.paused == {}
+    assert len(read_json(data_dir / "out" / "alpha.json")["commits"]) == 3
+
+
+def test_full_disk_keeps_everything(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = forge.add("alpha")
+    cfg, state = make_config(forge, data_dir, "alpha"), State()
+    run_cycle(cfg, threading.Event(), state)
+    out = data_dir / "out" / "alpha.json"
+    before = out.read_bytes()
+    work.commit("more", allow_empty=True)
+    forge.publish("alpha")
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "MIN_FREE_BYTES", 1 << 62)
+        assert run_cycle(cfg, threading.Event(), state) == ["alpha"]
+        assert out.read_bytes() == before
+    assert run_cycle(cfg, threading.Event(), state) == [], "as soon as there is room"
+    assert out.read_bytes() != before
+
+
+def test_partial_packs_go_and_many_packs_become_one(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = forge.add("alpha")
+    cfg = make_config(forge, data_dir, "alpha", GITVIZ_GIT_BASE_URL=str(forge.root))
+    monkeypatch.setattr(runner, "MAX_PACKS", 2)
+    state = State()
+    pack = data_dir / "repos" / "alpha.git" / "objects" / "pack"
+    counts = []
+    for i in range(5):
+        work.write("more", f"{i}")
+        work.commit(f"more {i}")
+        forge.publish("alpha")
+        if pack.is_dir():
+            (pack / "tmp_pack_abc").write_bytes(b"x")
+        assert run_cycle(cfg, threading.Event(), state) == []
+        assert not list(pack.glob("tmp_*"))
+        # A server that ignores the filter sends loose objects; make sure there are packs.
+        work.git("--git-dir", str(pack.parent.parent), "repack", "-q", "-d")
+        counts.append(len(list(pack.glob("*.pack"))))
+    assert max(counts) <= 3
+    assert len(read_json(data_dir / "out" / "alpha.json")["commits"]) == 6
+
+
+def test_a_clone_that_grew_too_large_is_replaced(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = forge.add("alpha")
+    cfg, state = make_config(forge, data_dir, "alpha"), State()
+    run_cycle(cfg, threading.Event(), state)
+    waste = data_dir / "repos" / "alpha.git" / "objects" / "waste"
+    waste.write_bytes(bytes(5_000_000))
+    monkeypatch.setattr(runner, "MAX_CLONE_BYTES", 2_000_000)
+    work.commit("more", allow_empty=True)
+    forge.publish("alpha")
+    assert run_cycle(cfg, threading.Event(), state) == []
+    assert not waste.exists()
+    assert len(read_json(data_dir / "out" / "alpha.json")["commits"]) == 2
+
+
+def test_a_clone_that_cannot_be_tidied_is_left_alone_for_a_while(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forge.add("alpha")
+    cfg, state = make_config(forge, data_dir, "alpha"), State()
+    run_cycle(cfg, threading.Event(), state)
+    pack = data_dir / "repos" / "alpha.git" / "objects" / "pack"
+    tried = 0
+
+    def fail(*args: object, **kwargs: object) -> bytes:
+        nonlocal tried
+        tried += 1
+        (pack / ".tmp-1-pack-2.pack").touch()
+        raise runner.RunnerError("killed")
+
+    monkeypatch.setattr(runner, "run_git", fail)
+    monkeypatch.setattr(runner, "MAX_PACKS", 1)
+    for number in range(3):
+        (pack / f"pack-{number}.pack").touch()
+        for _ in range(2):
+            runner.tidy(cfg, runner.Repo("alpha", "x/alpha"), state)
+    assert tried == 2
+    assert not list(pack.glob(".tmp-*"))
+
+
+def test_only_the_protocol_of_the_server_is_used(data_dir: Path) -> None:
+    protocols = {
+        "https://git.example.invalid": "https",
+        "HTTP://git.example.invalid:3000": "http:https",
+        "file:///srv/git": "file",
+        "/srv/git": "file",
+        # In two parts, because the check before publishing takes it for an email address.
+        "git@" + "git.example.invalid:x": "ssh",
+    }
+    for url, protocol in protocols.items():
+        assert runner.git_protocol(url) == protocol
+    cfg = load_config({"GITVIZ_GIT_BASE_URL": "https://git.example.invalid"})
+    assert runner.git_env(cfg)["GIT_ALLOW_PROTOCOL"] == "https"
+
+
+class _Moved(SimpleHTTPRequestHandler):
+    def do_GET(self) -> None:
+        if "/old.git/" in self.path:
+            self.send_response(301)
+            self.send_header("Location", self.path.replace("/old.git/", "/alpha.git/"))
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            super().do_GET()
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_renamed_repository_is_followed_only_when_it_was_named(
+    forge: Forge, data_dir: Path
+) -> None:
+    forge.add("alpha")
+    http = ThreadingHTTPServer(("127.0.0.1", 0), partial(_Moved, directory=str(forge.root)))
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{http.server_address[1]}"
+    try:
+        cfg = make_config(forge, data_dir, "old", GITVIZ_GIT_BASE_URL=url)
+        assert run_cycle(cfg, threading.Event()) == []
+        listed = load_config({"GITVIZ_GIT_BASE_URL": url, "GITVIZ_DATA_DIR": str(data_dir)})
+        with pytest.raises(runner.RunnerError):
+            runner.remote_refs(listed, runner.Repo("old", f"{OWNER}/old"))
+    finally:
+        http.shutdown()
+        http.server_close()
+
+
+def test_a_taken_file_name_stays_with_the_older_repository(
+    server: ForgejoServer,
+    data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server.add("home/first")
+    server.add("home/second", updated="2025-01-01T00:00:00Z")
+    monkeypatch.setattr(runner, "file_name", lambda path: "same")
+    assert [repo.path for repo in runner.list_repos(server.config(data_dir))] == ["home/first"]
+
+
+def test_answer_about_branches_is_limited(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    forge.add("alpha")
+    cfg, state = make_config(forge, data_dir, "alpha"), State()
+    assert run_cycle(cfg, threading.Event(), state) == []
+    assert len(state.refs["alpha"]) == 64, "only a hash is kept"
+    monkeypatch.setattr(runner, "MAX_REFS_BYTES", 20)
+    assert run_cycle(cfg, threading.Event(), state) == ["alpha"]

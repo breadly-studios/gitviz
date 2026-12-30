@@ -3,7 +3,8 @@
 The web server hands URLs typed by users to :class:`Fetcher`. Only hosts that the operator
 listed are contacted, no credentials are ever sent, and one job runs at a time with limits
 on time, size and number of commits. The clone holds history only (``--filter=blob:none``)
-and is deleted as soon as its JSON is written.
+and is deleted as soon as its JSON is written. A result goes once its repository can no longer
+be read without signing in.
 """
 
 from __future__ import annotations
@@ -36,7 +37,14 @@ from gitviz.extract import (
     write_bytes_atomic,
     write_json,
 )
-from gitviz.gitcmd import GitError, run_capped
+from gitviz.gitcmd import (
+    MAX_STDERR_BYTES,
+    GitError,
+    GitTooLargeError,
+    limit_memory,
+    run_capped,
+    tree_size,
+)
 
 log = logging.getLogger("gitviz.fetch")
 
@@ -56,12 +64,23 @@ META_SUFFIX = ".meta.json"
 MAX_LOG_BYTES = 48 * 1024 * 1024
 MAX_CHANGES = 1_000_000
 MAX_MAILMAP_BYTES = 1024 * 1024
+MAX_GIT_MEMORY = 768 * 1024 * 1024  # of each git process
 MAILMAP_TIMEOUT = 30
+# Each result is checked about once a day, one at a time. Only when two checks, this far apart,
+# say that the repository is private or gone is it deleted.
+CHECKS_NAME = ".checks.json"
+CHECK_PAUSE = 60
+CHECK_AFTER = 24 * 3600
+CONFIRM_AFTER = 3600
+CHECK_TIMEOUT = 60
 
 KEY_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,120}-[0-9a-f]{10}")
 _SEGMENT_RE = re.compile(r"\.?[A-Za-z0-9_][A-Za-z0-9._-]{0,99}")  # .github is a real name
 _HOST_RE = re.compile(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:[0-9]{1,5})?")
 _PROGRESS_RE = re.compile(rb"(Receiving objects|Resolving deltas):\s+(\d+)%")
+_GONE_RE = re.compile(
+    r"remote: .*\b(repository|project)\b.*\b(not (be )?found|does not exist)", re.IGNORECASE
+)
 # Pages of a repository on GitHub, GitLab and Forgejo. What follows them is not its path.
 _PAGE_WORDS = {
     "-", "tree", "blob", "src", "commit", "commits", "branches", "tags", "releases",
@@ -168,6 +187,10 @@ class Limits:
     keep: int = DEFAULT_KEEP
 
 
+Check = tuple[float, float, bool]
+_ACTIVE = frozenset({"queued", "cloning", "reading"})
+
+
 @dataclass
 class Job:
     """State of one request, as the page sees it."""
@@ -195,6 +218,9 @@ def git_env(scheme: str) -> dict[str, str]:
     env.update(
         GIT_CONFIG_NOSYSTEM="1",
         GIT_CONFIG_GLOBAL=os.devnull,
+        # Nothing is ever found below a file: no .netrc, no attributes.
+        HOME=os.devnull,
+        XDG_CONFIG_HOME=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GIT_ALLOW_PROTOCOL=scheme,
         # The clone has no file contents; never download them one by one afterwards.
@@ -211,6 +237,9 @@ def _network_git(git: str) -> list[str]:
         "-c", "core.askPass=",
         # Redirects could lead away from the allowed host.
         "-c", "http.followRedirects=false",
+        # It would go on by itself after git has ended, without any limit.
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
         "-c", "http.lowSpeedLimit=1000",
         "-c", "http.lowSpeedTime=30",
     ]  # fmt: skip
@@ -224,7 +253,7 @@ def clone_command(git: str, url: str, dest: Path) -> list[str]:
     ]  # fmt: skip
 
 
-def reading_env(git: str, clone: Path, scheme: str) -> dict[str, str]:
+def reading_env(git: str, clone: Path, scheme: str, max_size: int) -> dict[str, str]:
     """Environment for reading ``clone``, after getting the one file that git log needs.
 
     git looks up author names in ``HEAD:.mailmap``, which a clone without file contents
@@ -234,22 +263,23 @@ def reading_env(git: str, clone: Path, scheme: str) -> dict[str, str]:
     lazy = {k: v for k, v in env.items() if k != "GIT_NO_LAZY_FETCH"}
     cmd = [*_network_git(git), "-C", str(clone), "cat-file", "blob", "HEAD:.mailmap"]
     try:
-        run_capped(cmd, env=lazy, timeout=MAILMAP_TIMEOUT, max_bytes=MAX_MAILMAP_BYTES)
+        run_capped(
+            cmd,
+            env=lazy,
+            timeout=MAILMAP_TIMEOUT,
+            max_bytes=MAX_MAILMAP_BYTES,
+            max_memory=MAX_GIT_MEMORY,
+            check=lambda: check_size(clone, max_size),
+        )
     except GitError as err:
         log.debug("reading without a mailmap: %s", err)  # most repositories have none
         env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="mailmap.blob", GIT_CONFIG_VALUE_0="")
     return env
 
 
-def tree_size(root: Path) -> int:
-    total = 0
-    for folder, _, names in os.walk(root):
-        for name in names:
-            try:
-                total += (Path(folder) / name).lstat().st_size
-            except OSError:
-                continue  # git renames and removes temporary files while we look
-    return total
+def check_size(folder: Path, max_bytes: int) -> None:
+    if tree_size(folder) > max_bytes:
+        raise GitTooLargeError(f"the clone is larger than {max_bytes >> 20} MB")
 
 
 def explain_clone_failure(stderr: bytes, target: Target) -> str:
@@ -270,8 +300,46 @@ def explain_clone_failure(stderr: bytes, target: Target) -> str:
     return f"Cloning from {target.host} failed."
 
 
+def can_be_read(git: str, target: Target, stop: threading.Event) -> bool | None:
+    """Whether anyone can read the repository. None if the host gave no clear answer.
+
+    Hosts say the same about a private repository and one that does not exist.
+    """
+
+    def check() -> None:
+        if stop.is_set():
+            raise GitError("the server is shutting down")
+
+    cmd = [*_network_git(git), "ls-remote", "--", target.clone_url, "HEAD"]
+    try:
+        run_capped(
+            cmd,
+            env=git_env(target.scheme),
+            timeout=CHECK_TIMEOUT,
+            max_bytes=MAX_MAILMAP_BYTES,
+            max_memory=MAX_GIT_MEMORY,
+            check=check,
+        )
+    except GitError as err:
+        text = str(err)
+        if "returned error: 30" in text:
+            return True  # it has moved
+        # Status 401, which GitHub, GitLab and Forgejo answer in both cases.
+        if "fatal: could not read Username for " in text:
+            return False
+        # Status 404 is also what a proxy says when the host behind it is down, so the host
+        # itself has to say what it did not find.
+        if re.search(r"^fatal: repository '.*' not found", text, re.MULTILINE) and _GONE_RE.search(
+            text
+        ):
+            return False
+        log.debug("no clear answer about %s: %s", target.url, text)
+        return None
+    return True
+
+
 class Fetcher:
-    """Runs clone jobs one at a time in a background thread."""
+    """Runs clone jobs one at a time in a background thread, and checks results in another."""
 
     def __init__(
         self, folder: Path, hosts: Mapping[str, str], limits: Limits | None = None, git: str = "git"
@@ -285,6 +353,14 @@ class Fetcher:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._work, name="fetch", daemon=True)
+        # Result -> when it was last checked, since when it cannot be read (0: it can), and
+        # whether the last answer said so.
+        self._checks: dict[str, Check] = {}
+        # The same moments by a clock that nobody sets, for those of this run.
+        self._refused: dict[str, float] = {}
+        self._started = time.monotonic()
+        self._failed: queue.Queue[str | None] = queue.Queue()  # results to check now
+        self._checker = threading.Thread(target=self._check_all, name="fetch-check", daemon=True)
 
     # --- called by the web server ------------------------------------------------
 
@@ -293,25 +369,30 @@ class Fetcher:
         with tempfile.TemporaryFile(dir=self.folder):
             pass  # raises OSError now, not on the first request, if we cannot write here
         self._remove_leftovers()
+        self._checks = self._load_checks()
         self._thread.start()
+        self._checker.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._queue.put(None)
         if self._thread.is_alive():
             self._thread.join(timeout=8)
+        self._failed.put(None)
+        if self._checker.is_alive():
+            self._checker.join(timeout=1)
 
     def submit(self, text: str, refresh: bool = False) -> Job:
         """Queue a repository, or return the job or recent result that already covers it."""
         target = parse_target(text, self.hosts)
         with self._lock:
             job = self._jobs.get(target.key)
-            if job and job.state in {"queued", "cloning", "reading"}:
+            if job and job.state in _ACTIVE:
                 return job
             age = self._age(target.key)
             if age is not None and age < REFRESH_AFTER and not refresh:
                 return Job(target.key, target.url, "ready")
-            waiting = sum(j.state in {"queued", "cloning", "reading"} for j in self._jobs.values())
+            waiting = sum(j.state in _ACTIVE for j in self._jobs.values())
             if waiting >= MAX_QUEUE:
                 raise FetchError("Too many repositories are waiting. Try again in a minute.")
             job = Job(target.key, target.url)
@@ -385,6 +466,8 @@ class Fetcher:
                 job.error = error
                 job.finished = time.time()
                 job.state = state
+            if state == "failed" and self._age(target.key) is not None:
+                self._failed.put(target.key)
 
     def _run(self, target: Target, job: Job) -> None:
         work = Path(tempfile.mkdtemp(prefix=".clone-", dir=self.folder))
@@ -400,10 +483,11 @@ class Fetcher:
                     git=self.git,
                     max_commits=self.limits.max_commits,
                     exact_renames=True,
-                    env=reading_env(self.git, clone, target.scheme),
+                    env=reading_env(self.git, clone, target.scheme, self.limits.max_bytes),
                     timeout=self.limits.timeout,
                     max_bytes=MAX_LOG_BYTES,
                     max_changes=MAX_CHANGES,
+                    max_memory=MAX_GIT_MEMORY,
                 )
             except HistoryTooLargeError as err:
                 log.warning("%s: %s", target.url, err)
@@ -447,7 +531,10 @@ class Fetcher:
             log.error("%s", err)
             raise FetchError("The server could not save the result.") from err
         log.info("wrote %s (%d commits)", target.key, len(commits))
-        self._expire()
+        with self._lock:
+            self._checks[target.key] = (time.time(), 0.0, False)
+            self._save_checks()
+            self._expire()
 
     def _expire(self) -> None:
         metas = sorted(
@@ -457,6 +544,117 @@ class Fetcher:
             key = meta.name.removesuffix(META_SUFFIX)
             (self.folder / f"{key}.json").unlink(missing_ok=True)
             meta.unlink(missing_ok=True)
+
+    # --- repositories that are no longer public ----------------------------------
+
+    def _load_checks(self) -> dict[str, Check]:
+        try:
+            saved = json.loads((self.folder / CHECKS_NAME).read_text(encoding="utf-8"))
+            return {
+                str(key): (float(last), float(since), bool(refused))
+                for key, (last, since, refused) in saved.items()
+            }
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, AttributeError) as err:
+            log.warning("starting the checks of results again: %s", err)
+            return {}
+
+    def _save_checks(self) -> None:
+        self._checks = {k: v for k, v in self._checks.items() if self._age(k) is not None}
+        try:
+            write_bytes_atomic(json.dumps(self._checks).encode(), self.folder / CHECKS_NAME)
+        except ExtractError as err:
+            log.warning("%s", err)
+
+    def _check_all(self) -> None:
+        while not self._stop.is_set():
+            try:
+                try:
+                    key = self._failed.get(timeout=CHECK_PAUSE)
+                except queue.Empty:
+                    key = self._next_check(time.time())
+                if key is not None:
+                    self._check(key)
+            except Exception:
+                log.exception("checking results: unexpected error")
+
+    def _next_check(self, now: float) -> str | None:
+        """The result whose check is due for longest."""
+        due: list[tuple[float, str]] = []
+        for path in self.folder.glob(f"*{META_SUFFIX}"):
+            key = path.name.removesuffix(META_SUFFIX)
+            age = self._age(key)
+            if age is None or self._target_of(key) is None:
+                continue
+            last, _, refused = self._checks.get(key, (time.time() - age, 0.0, False))
+            # A time in the future comes from a clock that was wrong.
+            passed = now - last if last <= now else CHECK_AFTER
+            over = passed - (CONFIRM_AFTER if refused else CHECK_AFTER)
+            if over >= 0:
+                due.append((over, key))
+        return max(due)[1] if due else None
+
+    def _target_of(self, key: str) -> Target | None:
+        """The repository of a result. None if its host may not be contacted any more."""
+        try:
+            meta = json.loads((self.folder / f"{key}{META_SUFFIX}").read_text(encoding="utf-8"))
+            target = parse_target(meta["url"], self.hosts)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, FetchError):
+            return None
+        return target if target.key == key else None
+
+    def _check(self, key: str) -> None:
+        """Ask the host about one result, and delete it when that is the second clear no."""
+        target = self._target_of(key)
+        if target is None:
+            return
+        file = self.folder / f"{key}.json"
+        try:
+            before = file.stat()
+        except OSError:
+            return
+        readable = can_be_read(self.git, target, self._stop)
+        with self._lock:
+            job = self._jobs.get(key)
+            try:
+                changed = file.stat().st_mtime_ns != before.st_mtime_ns
+            except OSError:
+                return
+            if changed or (job and job.state in _ACTIVE):
+                return  # it is being read again, which tells more
+            now = time.time()
+            since = self._checks.get(key, (0.0, 0.0, False))[1]
+            if readable or since > now or since < before.st_mtime:
+                since = 0.0  # it can be read, or could after that answer
+            if not since:
+                self._refused.pop(key, None)
+            gone = False
+            if readable is False:
+                # By both clocks, as one of them may have been set in between.
+                passed = time.monotonic() - self._refused.setdefault(
+                    key, self._started if since else time.monotonic()
+                )
+                gone = bool(since) and min(passed, now - since) >= CONFIRM_AFTER
+                since = since or now
+            self._checks[key] = (now, since, readable is False)
+            self._save_checks()
+            if gone:
+                self._delete(key, target)
+
+    def _delete(self, key: str, target: Target) -> None:
+        # The result first: without it, the rest is neither listed nor served.
+        (self.folder / f"{key}.json").unlink(missing_ok=True)
+        (self.folder / f"{key}{META_SUFFIX}").unlink(missing_ok=True)
+        job = self._jobs.get(key)
+        if job and job.state == "ready":
+            del self._jobs[key]
+        self._refused.pop(key, None)
+        if not any(j.state in _ACTIVE for j in self._jobs.values()):
+            for path in self.folder.glob(".clone-*"):
+                shutil.rmtree(path, ignore_errors=True)
+        self._save_checks()
+        log.info("deleted the history of %s, which is private or gone", target.url)
 
     def _clone(self, target: Target, dest: Path, job: Job) -> None:
         stderr = self._run_clone(
@@ -484,9 +682,13 @@ class Fetcher:
                 log.error("could not run %s: %s", cmd[0], err)
                 raise FetchError("git is not available on the server.") from err
 
+            limit_memory(proc.pid, MAX_GIT_MEMORY)
+
             def tail() -> bytes:
                 # pread leaves alone the file position, which git's writes share.
                 size = os.fstat(err_file.fileno()).st_size
+                if size > MAX_STDERR_BYTES:
+                    raise FetchError("The other server sent too many messages.")
                 return os.pread(err_file.fileno(), 4000, max(0, size - 4000))
 
             try:

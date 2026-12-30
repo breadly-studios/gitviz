@@ -13,6 +13,7 @@ import { MAX_ABS_T, isNonNegInt, isObj } from "./check.js";
 export const SERVER_URL = "data/_server.json";
 export const MAX_DAYS = 7;
 const DAY = 86400;
+const MAX_BRANCH_DISCS = 200; // per repository, far more than people work on in a week
 const MAX_LABEL = 48; // characters of a commit message next to its star
 
 // All commits that came in through mirrors are of one type, as all .py files are in a
@@ -104,6 +105,14 @@ export function serverHistory(doc, days, mirrors = true) {
   const colors = new Map(ranked.slice(0, ORG_COLORS.length).map((org, i) => [typeOf.get(org), ORG_COLORS[i]]));
   colors.set(MIRROR, MIRROR_COLOR);
 
+  // Each branch is a disc. Only the ones with the newest commits get their own.
+  const discs = new Map(); // repository -> its branches with a disc
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const { r, b } = kept[i];
+    const own = discs.get(r) ?? new Set();
+    if (own.size < MAX_BRANCH_DISCS) discs.set(r, own.add(b));
+  }
+
   // Branch names contain "/", so the paths are made of numbers and named here.
   const nodes = new Map(); // path of an organization, repository or branch -> {label, title, type}
   const commitAt = new Map(); // path of a star -> commit
@@ -112,11 +121,13 @@ export function serverHistory(doc, days, mirrors = true) {
     const org = orgOf(repo);
     const branch = doc.repos[c.r].branches[c.b].name || "(no name)";
     const type = repo.mirror ? MIRROR : typeOf.get(org);
-    const dir = repo.mirror ? repo.name : `${repo.name}/${c.b}`;
+    const hasDisc = discs.get(c.r).has(c.b);
+    const dir = repo.mirror ? repo.name : `${repo.name}/${hasDisc ? c.b : "more"}`;
+    const disc = hasDisc ? branch : "more branches";
     if (!nodes.has(dir)) {
       nodes.set(org, { label: org, title: org, type: typeOf.get(org) });
       nodes.set(repo.name, { label: repo.name.slice(org.length + 1), title: repo.mirror ? `${repo.name} (mirror)` : repo.name, type });
-      if (dir !== repo.name) nodes.set(dir, { label: branch, title: `${repo.name}, ${branch}`, type });
+      if (dir !== repo.name) nodes.set(dir, { label: disc, title: `${repo.name}, ${disc}`, type });
     }
     const path = `${dir}/${i}.${type}`;
     const commit = { t: c.t, a: c.a, msg: c.msg, n: c.n, where: `${repo.name} · ${branch}${repo.mirror ? " · mirror sync" : ""}`, changes: [["A", path]] };
