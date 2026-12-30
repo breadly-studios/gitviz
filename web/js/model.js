@@ -28,6 +28,9 @@ export function defaultInterval(n) {
   return Math.max(64, Math.ceil(n / 64));
 }
 
+// All snapshots together: 64 of 25,000 files. A history that begins with very many files gets fewer.
+export const MAX_SNAPSHOT_FILES = 1_600_000;
+
 /**
  * @param {Array} commits  validated commits, ascending by t
  * @param {{interval?: number, colors?: Map<string, string>, names?: object}} [opts]  colors
@@ -36,12 +39,20 @@ export function defaultInterval(n) {
  *   snapshots[k] is the state at N = k * interval.
  */
 export function buildHistory(commits, opts = {}) {
-  const interval = Math.max(1, opts.interval ?? defaultInterval(commits.length));
-  const snapshots = [new Map()];
+  let interval = Math.max(1, opts.interval ?? defaultInterval(commits.length));
+  let snapshots = [new Map()];
+  let kept = 0;
   const files = new Map();
   for (let i = 0; i < commits.length; i++) {
     applyCommit(files, commits[i], i);
-    if ((i + 1) % interval === 0) snapshots.push(new Map(files));
+    if ((i + 1) % interval !== 0) continue;
+    snapshots.push(new Map(files));
+    kept += files.size;
+    while (kept > MAX_SNAPSHOT_FILES && snapshots.length > 2) {
+      snapshots = snapshots.filter((_, k) => k % 2 === 0); // every other one
+      interval *= 2;
+      kept = snapshots.reduce((sum, s) => sum + s.size, 0);
+    }
   }
   return { commits, interval, snapshots, colors: opts.colors ?? starColors(commits), names: opts.names ?? null };
 }

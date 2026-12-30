@@ -83,3 +83,15 @@ test("a jump back takes the authors away who come later", () => {
   goTo(v, h, 1, ON);
   assert.equal(v.scene.authors.size, 0);
 });
+
+test("a shortened history shows its first author at the files of that change only", () => {
+  const older = Array.from({ length: 200 }, (_, i) => ["A", `old/${i}.txt`]);
+  const list = commits();
+  list[0] = { ...list[0], n: 1, changes: [...older, ["A", "src/mine.js"]] };
+  const h = buildHistory(list);
+  const v = createView(h, 0);
+  goTo(v, h, 1, ON);
+  assert.equal(v.files.size, 201);
+  assert.equal(v.scene.beams.length, 1);
+  assert.equal(v.scene.files.get("src/mine.js").op, "A");
+});

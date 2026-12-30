@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyCommit, buildHistory, stateAt } from "../js/model.js";
+import { applyCommit, buildHistory, MAX_SNAPSHOT_FILES, stateAt } from "../js/model.js";
 
 function commits() {
   return [
@@ -74,4 +74,13 @@ test("default interval keeps snapshot count bounded", () => {
   const h = buildHistory(big);
   assert.ok(h.snapshots.length <= 66, `got ${h.snapshots.length}`);
   assert.equal(stateAt(h, 10000).size, 50);
+});
+
+test("a history that begins with very many files keeps fewer snapshots, and seeks right", () => {
+  const files = Array.from({ length: 100_000 }, (_, i) => ["A", `old/${i}`]);
+  const commits = Array.from({ length: 6400 }, (_, i) => ({ t: i, a: 0, msg: "", changes: i ? [["A", `new/${i}`]] : files }));
+  const h = buildHistory(commits);
+  assert.ok(h.snapshots.reduce((sum, s) => sum + s.size, 0) <= MAX_SNAPSHOT_FILES);
+  assert.ok(h.snapshots.length > 4);
+  for (const n of [0, 1, 99, 1600, 3201, 6400]) assert.equal(stateAt(h, n).size, n ? 99_999 + n : 0);
 });

@@ -261,12 +261,18 @@ function unload() {
   exportUi.refresh();
 }
 
+/** Nothing takes the place of the history: its last picture must not stay either. */
+function leaveViewer() {
+  unload();
+  setViewerHidden(true);
+}
+
 async function loadFromUrl(token) {
   let url;
   try {
     url = resolveDataUrl(location.search, location.href);
   } catch (e) {
-    if (st.data) unload();
+    if (st.data) leaveViewer();
     showError(e.message);
     return;
   }
@@ -278,7 +284,7 @@ async function loadFromUrl(token) {
     load(parseData(text));
   } catch (e) {
     if (token !== nav.token) return;
-    if (st.data) unload(); // not the picture of one repository under the address of another
+    if (st.data) leaveViewer(); // not the picture of one repository under the address of another
     reportLoadFailure(`Could not load ${url}`, e);
     nextRepoSoon();
   }

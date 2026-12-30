@@ -758,7 +758,13 @@ test("a link that fails does not leave the picture of another repository", async
   assert.equal(visible(t, "error"), true);
   assert.equal(text(t.$("repo")), "");
   assert.ok(!doc.title.includes("gitviz"));
+  assert.equal(visible(t, "view"), false, "its last picture is gone too");
   t.frame();
+  history.pushState(null, "", "?data=data/gitviz.json");
+  history.pushState(null, "", "?data=data/gitviz.json");
+  history.back();
+  await settle();
+  assert.equal(visible(t, "view"), true);
 });
 
 test("a local file does not keep the address of the repository before it", async () => {

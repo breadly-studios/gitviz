@@ -326,6 +326,26 @@ def test_older_files_are_left_out_when_they_are_too_many(repo: GitRepo) -> None:
     assert files_shown(doc) == {"f7.txt", "f8.txt", "f9.txt"}
 
 
+def test_without_the_older_files_a_merge_removes_none_that_it_does_not_know(repo: GitRepo) -> None:
+    for i in range(10):
+        repo.write(f"f{i}.txt", f"{i}\n")
+        repo.commit(f"c{i}")
+    repo.git("switch", "-q", "-c", "side")
+    repo.write("f0.txt", "other\n")
+    repo.commit("edit")
+    repo.write("f0.txt", "0\n")
+    repo.commit("back")
+    repo.git("switch", "-q", "main")
+    repo.write("f9.txt", "new\n")
+    repo.commit("main")
+    merge(repo, "side")
+
+    doc = extract(repo.path, max_commits=5, max_changes=9)
+
+    assert "f1.txt" not in files_shown(doc)  # too many to show
+    assert "f0.txt" in files_shown(doc)
+
+
 def test_a_period_starts_with_the_files_of_that_time(repo: GitRepo) -> None:
     for i in range(5):
         repo.write(f"f{i}.txt", f"{i}\n")

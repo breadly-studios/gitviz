@@ -40,7 +40,9 @@ export function goTo(view, history, n, { hidden, effects }) {
       const c = commits[i];
       if (hidden.has(c.a)) continue;
       const ch = c.changes;
-      for (let j = 0; j < ch.length && j < MAX_BEAMS_PER_COMMIT; j++) touch(view.scene, ch[j][1], c.a, ch[j][0], j === 0, effects);
+      // A shortened history begins with the files from before it, which this author didn't touch.
+      const first = i === 0 && c.n < ch.length ? ch.length - c.n : 0;
+      for (let j = first; j < ch.length && j < first + MAX_BEAMS_PER_COMMIT; j++) touch(view.scene, ch[j][1], c.a, ch[j][0], j === first, effects);
     }
     if (!effects) settle(view.scene, changed ? 60 : 0);
   } else {

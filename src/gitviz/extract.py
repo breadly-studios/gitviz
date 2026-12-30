@@ -278,18 +278,22 @@ def first_line(message: str, limit: int = MAX_MSG_LEN) -> str:
     return line
 
 
-def fit_to_tree(commits: Sequence[Commit], main_line: Sequence[str], older: Sequence[str]) -> None:
+def fit_to_tree(
+    commits: Sequence[Commit], main_line: Sequence[str], older: Sequence[str] | None
+) -> None:
     """Make the files that the viewer shows end up as those in git.
 
     The viewer applies the changes of all branches one after the other, but only the main line
     says which files there are: a branch may still edit a file that was renamed there, or
     delete one that its merge keeps. What the commits of a branch left different is put right
-    in its merge. ``older`` are the files from before the first commit of ``main_line``.
+    in its merge. ``older`` are the files from before the first commit of ``main_line``, or None
+    when they are unknown. Then only the files that the main line changed itself are put right.
     """
     on_main = set(main_line)
     known = {c.sha: c for c in commits}
-    tree = set(older)
-    seen = set(older)  # what the viewer shows
+    tree = set(older or ())
+    seen = set(older or ())  # what the viewer shows
+    certain: set[str] = set()  # paths of the main line itself
     merged: set[str] = set()
 
     def branch_of(merge: Commit) -> Iterator[Commit]:
@@ -316,7 +320,10 @@ def fit_to_tree(commits: Sequence[Commit], main_line: Sequence[str], older: Sequ
         if commit.sha not in on_main:
             continue
         replay(tree, commit.changes)
+        certain.update(change.path for change in commit.changes)
         touched = {change.path for other in branch_of(commit) for change in other.changes}
+        if older is None:
+            touched &= certain
         for path in sorted(touched):
             if (path in tree) != (path in seen):
                 fix = Change("A" if path in tree else "D", path)
@@ -399,11 +406,11 @@ def _main_line(
     commits: Sequence[Commit],
     room: int | None,
     run: Callable[[list[str]], bytes],
-) -> tuple[list[str], list[str]]:
+) -> tuple[list[str], list[str] | None]:
     """The commits of the main line, newest first, and the files from before the oldest of them.
 
     Those files are needed when a limit or a date leaves older commits out. When they are more
-    than ``room``, the document does without them, as if they came later.
+    than ``room``, the answer is None, and the document does without them, as if they came later.
     """
     known = {c.sha: c for c in commits}
     # Not from the parents alone: with an end date the newest commits are not among them.
@@ -417,11 +424,11 @@ def _main_line(
         out = run([git, "-C", str(repo), *names])
     except GitTooLargeError:
         log.warning("%s has too many older files to show them", repo.name)
-        return line, []
+        return line, None
     raw = out.split(b"\0")[:-1]
     if room is not None and len(raw) > room:
         log.warning("%s has too many older files to show them", repo.name)
-        return line, []
+        return line, None
     paths = (clean_label(r.decode("utf-8", errors="replace"), MAX_PATH_LEN, r) for r in raw)
     return line, list(paths)
 
