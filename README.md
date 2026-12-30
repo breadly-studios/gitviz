@@ -103,13 +103,15 @@ The viewer depends on this format exactly. Any incompatible change needs a new `
 - `generated`: generation time, ISO 8601 in UTC.
 - `authors`: one entry per author name. `id` is the index used by commits, assigned in
   order of first appearance.
-- `commits`: sorted ascending by `t`. Commits with equal `t` keep git's history order.
-  - `t`: author time, Unix epoch seconds (integer).
+- `commits`: sorted ascending by `t`, always after their parents.
+  - `t`: Unix epoch seconds (integer): the earlier of author and committer time, but never before
+    a parent. So a rebase or a wrong clock can't put a commit before the one that it builds on.
   - `a`: author `id`.
   - `msg`: first line of the commit message. Longer than 120 characters is cut to 119
     characters plus `…`.
   - `changes`: list of `[kind, path]`. `kind` is `"A"` (added), `"M"` (modified) or
     `"D"` (deleted). Paths are relative to the repository root and use `/`. May be empty.
+  - `n` (optional): the number of changed files, where it isn't the number of `changes`.
 
 - `graph` (optional): the commits of **all** branches, for the Branches view. Documents without
   it are shown as one branch.
@@ -125,7 +127,13 @@ reached only through a merge belong to a deleted branch named in the merge messa
 
 ### How git history maps to the schema
 
-- Renames (`git log -M`) become a `D` of the old path followed by an `A` of the new path.
+- Renames (`git log -M`) become a `D` of the old path followed by an `A` of the new path, with an
+  `n` that counts them as one file.
+- After the last commit the files are exactly those in git. A branch can still edit a file that was
+  renamed on the main line, or delete one that its merge keeps; its merge then gets an extra `A` or
+  `D` that puts this right.
+- With a commit limit or `--since`, the first commit also gets an `A` for every file that was there
+  before it, unless they are too many.
 - Copy detection is not enabled, so a copied file is an `A` like any new file.
   Type changes (for example file to symlink) become `M`.
 - Merge commits are included and show their diff against the **first parent**
@@ -133,9 +141,9 @@ reached only through a merge belong to a deleted branch named in the merge messa
   Commits from the merged branch also appear on their own, so the same file change can
   appear twice: once on the branch commit and once on the merge.
 - The root commit shows all its files as `A`. Empty commits have an empty `changes` list.
-- `--since` and `--until` filter by committer date (git's behavior); `t` is author date.
+- `--since` and `--until` filter by committer date (git's behavior).
 - Paths and messages are read as UTF-8. Invalid bytes are replaced with `U+FFFD` and a
-  warning is logged.
+  warning is logged. Such a path ends in a hash of the original, as below.
 - Very long values are cut: author names after 200 characters, paths after 1024 and names of
   live branches after 200. Control characters without a short form in JSON become `U+FFFD`.
   A path or live branch name that was changed ends in `…` and a hash of the original, so

@@ -266,6 +266,7 @@ async function loadFromUrl(token) {
   try {
     url = resolveDataUrl(location.search, location.href);
   } catch (e) {
+    if (st.data) unload();
     showError(e.message);
     return;
   }
@@ -277,6 +278,7 @@ async function loadFromUrl(token) {
     load(parseData(text));
   } catch (e) {
     if (token !== nav.token) return;
+    if (st.data) unload(); // not the picture of one repository under the address of another
     reportLoadFailure(`Could not load ${url}`, e);
     nextRepoSoon();
   }
@@ -288,6 +290,8 @@ async function loadFromFile(file) {
   hideNotice();
   try {
     load(parseData(await file.text()));
+    // The address of the repository from before would bring that one back on a reload.
+    if (new URLSearchParams(location.search).has("data")) history.pushState(null, "", pickerTarget());
   } catch (e) {
     reportLoadFailure(`Could not load ${file.name}`, e);
   }
@@ -425,8 +429,14 @@ async function nextRepo() {
   const query = new URLSearchParams(location.search).get("playall");
   if (query === null || st.exporting) return;
   nav.index = null; // a playlist runs for days; pick up repositories that are new
-  const next = nextInPlaylist(playlist((await getIndex()).items, query), location.search);
-  if (!next || token !== nav.token) return;
+  const found = await getIndex();
+  if (token !== nav.token) return;
+  const next = nextInPlaylist(playlist(found.items, query), location.search);
+  if (!next) {
+    // A list that can't be read now may be there again in a moment.
+    if (found.items.length === 0 || brokenSources(found).length > 0) nextRepoSoon();
+    return;
+  }
   // Replaced, not pushed: Back leaves the playlist.
   history.replaceState(null, "", searchFor(next, location.search));
   route();
@@ -523,7 +533,7 @@ function describeCommit(c) {
   const parts = [`${formatMoment(c.t)} UTC`];
   if (c.where) parts.push(c.where);
   if (st.mode === "web") parts.push(st.graph.branches[c.b].name);
-  const n = st.mode === "web" || c.where ? c.n : c.changes.length;
+  const n = st.mode === "web" || c.where ? c.n : (c.n ?? c.changes.length);
   if (n !== undefined) parts.push(plural(n, "file changed", "files changed"));
   return parts.join(" · ");
 }
@@ -640,6 +650,13 @@ const resized = new ResizeObserver(() => {
 });
 // The canvases change size without the page doing so, for example when the controls appear.
 for (const e of [document.body, el.view, el.timeline]) resized.observe(e);
+// After a reset of the graphics card every canvas is empty, also the painter's own.
+for (const e of [el.view, el.timeline]) {
+  e.addEventListener("contextrestored", () => {
+    st.painter = createPainter(makeCanvas);
+    st.drawn = "";
+  });
+}
 
 /** Pixels on the right that the authors panel covers; on narrow screens it sits below. */
 const coveredRight = (w) => (w > 900 ? el.legendPanel.offsetWidth || 0 : 0);

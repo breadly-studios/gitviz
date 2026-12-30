@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,6 +34,7 @@ from gitviz.graph import (
     GraphCommit,
     Node,
     assign_branches,
+    commit_time,
     order_by_time,
     read_nodes,
     read_tips,
@@ -46,7 +47,6 @@ from gitviz.values import (
     clean_label,
     clean_name,
     cut_message,
-    read_time,
     shown,
 )
 
@@ -72,9 +72,10 @@ DEFAULT_LOG_LEVEL = "INFO"
 # the header and every name-status field with NUL, and paths are emitted raw (no quoting).
 RECORD_SEP = b"\x1e"
 FIELD_SEP = b"\x1f"
-# Hash, author time (epoch), author name (after .mailmap), raw body. Without the email
-# address: nothing needs it, so it is never read.
-LOG_FORMAT = "%x1e%H%x1f%at%x1f%aN%n%B"
+# Hash, parents, author and committer time (epoch), author name (after .mailmap), raw body.
+# Without the email address: nothing needs it, so it is never read.
+LOG_FORMAT = "%x1e%H%x1f%P%x1f%at%x1f%ct%x1f%aN%n%B"
+LOG_FIELDS = 5
 
 # Statuses git prints for --name-status with -M. R carries a similarity score. Copy
 # detection (C) is never requested, so a C status is treated as unexpected output.
@@ -108,6 +109,7 @@ class CommitEntry(TypedDict):
     a: int
     msg: str
     changes: list[list[str]]
+    n: NotRequired[int]
 
 
 class Document(TypedDict):
@@ -133,6 +135,8 @@ class Commit:
     author_name: str
     message: str
     changes: list[Change] = field(default_factory=list)
+    parents: list[str] = field(default_factory=list)  # also those that were not read
+    changed: int = 0  # files; a renamed one is one file and two changes
 
 
 # --- git ----------------------------------------------------------------------
@@ -160,6 +164,8 @@ def git_log_command(
         "-c",
         "diff.relative=false",
         "log",
+        # Parents before children, and the same commits at a limit as in the graph.
+        "--date-order",
         "--reverse",
         "--name-status",
         # A clone without file contents can only tell exact renames apart.
@@ -205,20 +211,18 @@ def parse_log(data: bytes) -> list[Commit]:
             invalid += 1
             return raw.decode("utf-8", errors="replace")
 
-    def parse_header(token: bytes, previous: int) -> Commit:
+    def parse_header(token: bytes) -> Commit:
         head, newline, body = token[len(RECORD_SEP) :].partition(b"\n")
-        fields = head.split(FIELD_SEP, 2)
-        if len(fields) != 3 or not newline:
+        fields = head.split(FIELD_SEP, LOG_FIELDS - 1)
+        if len(fields) != LOG_FIELDS or not newline:
             raise ExtractError(f"malformed commit header in git output: {shown(token)}")
-        sha, time_text, name = fields
-        # Old tools wrote commits without a date. git prints nothing for it then, and the
-        # commit is shown at the time of the one before it.
-        time = read_time(time_text.decode("ascii", errors="replace"))
+        sha, parents, *dates = (f.decode("ascii", errors="replace") for f in fields[:-1])
         return Commit(
-            sha=sha.decode("ascii", errors="replace"),
-            time=previous if time is None else time,
-            author_name=clean_name(decode(name)),
+            sha=sha,
+            time=commit_time(dates),
+            author_name=clean_name(decode(fields[-1])),
             message=decode(cut_message(body)),
+            parents=parents.split(),
         )
 
     def take_path(status: str) -> str:
@@ -234,13 +238,14 @@ def parse_log(data: bytes) -> list[Commit]:
         token = tokens[i]
         i += 1
         if token.startswith(RECORD_SEP):
-            current = parse_header(token, current.time if current else 0)
+            current = parse_header(token)
             commits.append(current)
             continue
         if current is None:
             raise ExtractError(f"unexpected git output before first commit: {shown(token)}")
         # git puts a newline between the header and the first name-status entry.
         status = token[:MAX_STATUS_BYTES].decode("ascii", errors="replace").lstrip("\n")
+        current.changed += 1
         if _SIMPLE_STATUS.fullmatch(status):
             kind = "M" if status == "T" else status
             current.changes.append(Change(kind, take_path(status)))
@@ -273,28 +278,76 @@ def first_line(message: str, limit: int = MAX_MSG_LEN) -> str:
     return line
 
 
+def fit_to_tree(commits: Sequence[Commit], main_line: Sequence[str], older: Sequence[str]) -> None:
+    """Make the files that the viewer shows end up as those in git.
+
+    The viewer applies the changes of all branches one after the other, but only the main line
+    says which files there are: a branch may still edit a file that was renamed there, or
+    delete one that its merge keeps. What the commits of a branch left different is put right
+    in its merge. ``older`` are the files from before the first commit of ``main_line``.
+    """
+    on_main = set(main_line)
+    known = {c.sha: c for c in commits}
+    tree = set(older)
+    seen = set(older)  # what the viewer shows
+    merged: set[str] = set()
+
+    def branch_of(merge: Commit) -> Iterator[Commit]:
+        """The commits that this merge brings in, each only once."""
+        waiting = merge.parents[1:]
+        while waiting:
+            commit = known.get(waiting.pop())
+            if commit is None or commit.sha in merged or commit.sha in on_main:
+                continue
+            merged.add(commit.sha)
+            yield commit
+            waiting += commit.parents
+
+    def replay(files: set[str], changes: Iterable[Change]) -> None:
+        for change in changes:
+            if change.kind == "D":
+                files.discard(change.path)
+            else:
+                files.add(change.path)
+
+    ordered = [commit for _, commit in order_by_time(commits)]
+    for commit in ordered:
+        replay(seen, commit.changes)
+        if commit.sha not in on_main:
+            continue
+        replay(tree, commit.changes)
+        touched = {change.path for other in branch_of(commit) for change in other.changes}
+        for path in sorted(touched):
+            if (path in tree) != (path in seen):
+                fix = Change("A" if path in tree else "D", path)
+                commit.changes.append(fix)
+                replay(seen, [fix])
+    if older and ordered:
+        ordered[0].changes[:0] = [Change("A", path) for path in older]
+
+
 def build_document(repo_name: str, commits: Sequence[Commit], now: datetime) -> Document:
     """Build the viewer document."""
-    ordered = sorted(commits, key=lambda c: c.time)  # sorted() is stable
     # Authors are identified by name only. Identities with the same name but different
     # emails therefore share one id.
     ids: dict[str, int] = {}
     authors: list[AuthorEntry] = []
     entries: list[CommitEntry] = []
-    for commit in ordered:
+    for time, commit in order_by_time(commits):
         author_id = ids.get(commit.author_name)
         if author_id is None:
             author_id = len(authors)
             ids[commit.author_name] = author_id
             authors.append({"id": author_id, "name": commit.author_name})
-        entries.append(
-            {
-                "t": commit.time,
-                "a": author_id,
-                "msg": first_line(commit.message),
-                "changes": [[c.kind, c.path] for c in commit.changes],
-            }
-        )
+        entry: CommitEntry = {
+            "t": clamp(time),
+            "a": author_id,
+            "msg": first_line(commit.message),
+            "changes": [[c.kind, c.path] for c in commit.changes],
+        }
+        if commit.changed != len(commit.changes):
+            entry["n"] = commit.changed
+        entries.append(entry)
     generated = now.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     return {
         "version": SCHEMA_VERSION,
@@ -313,7 +366,7 @@ def build_graph(
     branches, owner = assign_branches(nodes, tips, head)
     authors = list(doc["authors"])
     ids = {a["name"]: a["id"] for a in authors}
-    changes = {c.sha: len(c.changes) for c in commits}
+    changes = {c.sha: c.changed for c in commits}
     index: dict[str, int] = {}
     entries: list[GraphCommit] = []
     for time, node in order_by_time(nodes):
@@ -337,6 +390,40 @@ def build_graph(
         "commits": entries,
     }
     return graph, authors
+
+
+def _main_line(
+    repo: Path,
+    ref: str,
+    git: str,
+    commits: Sequence[Commit],
+    room: int | None,
+    run: Callable[[list[str]], bytes],
+) -> tuple[list[str], list[str]]:
+    """The commits of the main line, newest first, and the files from before the oldest of them.
+
+    Those files are needed when a limit or a date leaves older commits out. When they are more
+    than ``room``, the document does without them, as if they came later.
+    """
+    known = {c.sha: c for c in commits}
+    # Not from the parents alone: with an end date the newest commits are not among them.
+    out = run([git, "-C", str(repo), "rev-list", "--first-parent", "--end-of-options", ref, "--"])
+    line = [sha for sha in out.decode("ascii", errors="replace").split() if sha in known]
+    before = known[line[-1]].parents[:1] if line else []
+    if not before:
+        return line, []
+    names = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", "--end-of-options", *before]
+    try:
+        out = run([git, "-C", str(repo), *names])
+    except GitTooLargeError:
+        log.warning("%s has too many older files to show them", repo.name)
+        return line, []
+    raw = out.split(b"\0")[:-1]
+    if room is not None and len(raw) > room:
+        log.warning("%s has too many older files to show them", repo.name)
+        return line, []
+    paths = (clean_label(r.decode("utf-8", errors="replace"), MAX_PATH_LEN, r) for r in raw)
+    return line, list(paths)
 
 
 def extract(
@@ -371,13 +458,19 @@ def extract(
         repo, ref, since, until, git, max_commits=max_commits, exact_renames=exact_renames
     )
     log.debug("running %s", cmd)
+
+    def run(cmd: list[str]) -> bytes:
+        return run_capped(cmd, env=env, timeout=timeout, max_bytes=max_bytes, max_memory=max_memory)
+
     try:
-        raw = run_capped(cmd, env=env, timeout=timeout, max_bytes=max_bytes, max_memory=max_memory)
+        raw = run(cmd)
         # Every change ends in at least two NULs, one after its status and one after its path.
         if max_changes is not None and raw.count(b"\0") > 2 * max_changes:
             raise HistoryTooLargeError(f"more than {max_changes} file changes")
         commits = parse_log(raw)
         del raw
+        room = None if max_changes is None else max_changes - sum(len(c.changes) for c in commits)
+        fit_to_tree(commits, *_main_line(repo, ref, git, commits, room, run))
         tips, head = read_tips(repo, ref, git, env, timeout, max_bytes, max_memory)
         nodes = read_nodes(
             repo,

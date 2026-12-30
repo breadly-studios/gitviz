@@ -1,6 +1,6 @@
 [project]
 name = "gitviz"
-version = "0.9.4"
+version = "0.9.6"
 description = "Self-hosted git history visualizer: history extractor"
 readme = "README.md"
 license = "AGPL-3.0-or-later"

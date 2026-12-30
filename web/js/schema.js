@@ -96,6 +96,7 @@ export function validate(data) {
       if (!Number.isInteger(c.a)) err(`${at}.a must be an integer author id`);
       else if (Array.isArray(data.authors) && !ids.has(c.a)) err(`${at}.a refers to unknown author ${c.a}`);
       if (typeof c.msg !== "string") err(`${at}.msg must be a string`);
+      if (c.n !== undefined && !isNonNegInt(c.n)) err(`${at}.n must be a non-negative integer`);
       if (!Array.isArray(c.changes)) return err(`${at}.changes must be an array`);
       c.changes.forEach((ch, j) => {
         const cat = `${at}.changes[${j}]`;

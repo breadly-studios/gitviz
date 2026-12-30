@@ -57,13 +57,17 @@ test("the page has an icon for tabs and home screens, and the files exist", () =
   }
 });
 
-test("the design language comes before our own styles, with its fonts next to it", () => {
+test("the design language comes before our own styles, with its fonts and pictures next to it", () => {
   assert.ok(html.indexOf('href="breadly/breadly.css"') > 0);
   assert.ok(html.indexOf('href="breadly/breadly.css"') < html.indexOf('href="style.css"'));
   const css = read("breadly/breadly.css");
-  for (const [, file] of css.matchAll(/url\((fonts\/[^)]+)\)/g)) {
+  for (const [, file] of css.matchAll(/url\(((?:fonts|images)\/[^)]+)\)/g)) {
     assert.ok(readFileSync(new URL(`../breadly/${file}`, import.meta.url)).length > 0, file);
   }
+});
+
+test("no text has a fixed size, so all of it follows the text size of the browser", () => {
+  assert.doesNotMatch(read("style.css"), /\bfont(-size)?:[^;]*\dpx/);
 });
 
 test("the days and mirrors of the whole server are labelled", () => {

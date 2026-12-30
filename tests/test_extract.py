@@ -121,13 +121,16 @@ def test_unusual_paths_are_kept_verbatim(repo: GitRepo, path: str) -> None:
     assert changes_of(extract(repo.path), 0) == [["A", path]]
 
 
-def test_non_utf8_path_is_replaced_not_dropped(repo: GitRepo) -> None:
-    raw = os.fsencode(str(repo.path)) + b"/bad\xff.txt"
-    with open(raw, "wb") as fh:  # noqa: PTH123 - pathlib cannot open undecodable bytes paths
-        fh.write(b"x\n")
+def test_non_utf8_paths_are_replaced_and_stay_apart(repo: GitRepo) -> None:
+    for name in (b"/bad\xfe.txt", b"/bad\xff.txt"):
+        raw = os.fsencode(str(repo.path)) + name
+        with open(raw, "wb") as fh:  # noqa: PTH123 - pathlib cannot open undecodable bytes paths
+            fh.write(b"x\n")
     repo.commit("bad bytes")
 
-    assert changes_of(extract(repo.path), 0) == [["A", "bad�.txt"]]
+    paths = [path for _, path in changes_of(extract(repo.path), 0)]
+    assert len(set(paths)) == 2
+    assert all(path.startswith("bad�.txt…") for path in paths)
 
 
 def test_invalid_utf8_is_logged_once_without_the_text(
@@ -218,6 +221,120 @@ def test_merge_commit_uses_first_parent_diff(repo: GitRepo) -> None:
     assert messages(doc) == ["base", "side work", "main work", "merge side"]
     # Merge shows what it brought into the first parent (main), not main's own work.
     assert changes_of(doc, 3) == [["A", "side.txt"]]
+
+
+# --- the files at the end -----------------------------------------------------
+
+
+def files_shown(doc: Any) -> set[str]:
+    """The files after the last commit, as the viewer works them out."""
+    files: set[str] = set()
+    for commit in doc["commits"]:
+        for kind, path in commit["changes"]:
+            if kind == "D":
+                files.discard(path)
+            else:
+                files.add(path)
+    return files
+
+
+def files_in_git(repo: GitRepo, ref: str = "HEAD") -> set[str]:
+    return set(repo.git("ls-tree", "-r", "--name-only", ref).split())
+
+
+def merge(repo: GitRepo, branch: str, *args: str) -> None:
+    repo._tick += 1
+    when = f"@{BASE_TIME + repo._tick * 60} +0000"
+    dates = {"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+    repo.git("merge", "-q", "--no-ff", *args, branch, "-m", f"merge {branch}", env=dates)
+
+
+def test_an_edit_on_an_older_branch_does_not_bring_a_renamed_file_back(repo: GitRepo) -> None:
+    text = "".join(f"line {i}\n" for i in range(30))
+    repo.write("old.txt", text)
+    repo.commit("base")
+    repo.git("switch", "-q", "-c", "side")
+    repo.git("switch", "-q", "main")
+    repo.git("mv", "old.txt", "new.txt")
+    repo.commit("rename")
+    repo.git("switch", "-q", "side")
+    repo.write("old.txt", text + "more\n")
+    repo.commit("edit")
+    repo.git("switch", "-q", "main")
+    merge(repo, "side")
+
+    doc = extract(repo.path)
+
+    assert files_in_git(repo) == {"new.txt"}
+    assert files_shown(doc) == {"new.txt"}
+    assert doc["graph"]["commits"][-1]["n"] == doc["commits"][-1]["n"] == 1  # what git says
+
+
+def test_a_file_that_only_a_branch_deleted_comes_back_with_its_merge(repo: GitRepo) -> None:
+    repo.write("a.txt", "a\n")
+    repo.write("b.txt", "b\n")
+    repo.commit("base")
+    repo.git("switch", "-q", "-c", "side")
+    repo.git("rm", "-q", "a.txt")
+    repo.write("c.txt", "c\n")
+    repo.commit("without a")
+    repo.git("switch", "-q", "main")
+    merge(repo, "side", "-s", "ours")
+
+    assert files_in_git(repo) == {"a.txt", "b.txt"}
+    assert files_shown(extract(repo.path)) == {"a.txt", "b.txt"}
+
+
+def test_a_deleted_file_stays_away_after_a_rebase(repo: GitRepo) -> None:
+    day = 86400
+    repo.write("a.txt", "a\n")
+    repo.write("b.txt", "b\n")
+    repo._tick = 20 * day
+    repo.commit("add", when=BASE_TIME + 5 * day)
+    repo.git("rm", "-q", "a.txt")
+    repo.commit("delete", when=BASE_TIME + 3 * day)
+
+    doc = extract(repo.path)
+
+    assert messages(doc) == ["add", "delete"]
+    assert files_shown(doc) == {"b.txt"}
+    times = [c["t"] for c in doc["commits"]]
+    assert times == sorted(times)
+
+
+def test_a_limit_keeps_the_files_from_before_it(repo: GitRepo) -> None:
+    for i in range(10):
+        repo.write(f"f{i}.txt", f"{i}\n")
+        repo.commit(f"c{i}")
+
+    doc = extract(repo.path, max_commits=3)
+
+    assert messages(doc) == ["c7", "c8", "c9"]
+    assert doc["truncated"] is True
+    assert files_shown(doc) == files_in_git(repo)
+    assert doc["commits"][0]["n"] == 1
+    assert "n" not in doc["commits"][1]
+
+
+def test_older_files_are_left_out_when_they_are_too_many(repo: GitRepo) -> None:
+    for i in range(10):
+        repo.write(f"f{i}.txt", f"{i}\n")
+        repo.commit(f"c{i}")
+
+    doc = extract(repo.path, max_commits=3, max_changes=9)
+
+    assert files_shown(doc) == {"f7.txt", "f8.txt", "f9.txt"}
+
+
+def test_a_period_starts_with_the_files_of_that_time(repo: GitRepo) -> None:
+    for i in range(5):
+        repo.write(f"f{i}.txt", f"{i}\n")
+        repo.commit(f"c{i}")
+
+    doc = extract(repo.path, since=f"@{BASE_TIME + 150}", until=f"@{BASE_TIME + 250}")
+
+    assert messages(doc) == ["c2", "c3"]
+    assert files_shown(doc) == {"f0.txt", "f1.txt", "f2.txt", "f3.txt"}
 
 
 # --- authors ----------------------------------------------------------------
@@ -312,9 +429,9 @@ def test_message_with_separator_like_characters(repo: GitRepo) -> None:
 # --- ordering and filters ---------------------------------------------------
 
 
-def test_commits_sorted_by_author_time(repo: GitRepo) -> None:
+def test_commits_sorted_by_time_after_their_parents(repo: GitRepo) -> None:
     repo.write("a", "1\n")
-    repo.commit("late", when=BASE_TIME + 1000)
+    repo.commit("written after it was committed", when=BASE_TIME + 1000)
     repo.write("a", "2\n")
     repo.commit("early", when=BASE_TIME + 10)
     repo.write("a", "3\n")
@@ -322,8 +439,9 @@ def test_commits_sorted_by_author_time(repo: GitRepo) -> None:
 
     doc = extract(repo.path)
 
-    assert messages(doc) == ["early", "middle", "late"]
-    assert [c["t"] for c in doc["commits"]] == [BASE_TIME + 10, BASE_TIME + 500, BASE_TIME + 1000]
+    assert messages(doc) == ["written after it was committed", "early", "middle"]
+    assert [c["t"] for c in doc["commits"]] == [BASE_TIME + 60, BASE_TIME + 60, BASE_TIME + 180]
+    assert [c["t"] for c in doc["graph"]["commits"]] == [c["t"] for c in doc["commits"]]
 
 
 def test_equal_times_keep_history_order(repo: GitRepo) -> None:
@@ -395,12 +513,12 @@ def test_ref_that_looks_like_an_option_is_rejected(repo: GitRepo) -> None:
     "data",
     [
         b"garbage without header\x00",
-        b"\x1eabc\x1f123\nsubject\x00",
-        b"\x1eabc\x1f123\x1fName\x00",
-        b"\x1eabc\x1f1\x1fName\ns\x00\nQ\x00path\x00",
-        b"\x1eabc\x1f1\x1fName\ns\x00\nR100\x00only-old\x00",
+        b"\x1eabc\x1f\x1f123\x1f123\nsubject\x00",
+        b"\x1eabc\x1f\x1f123\x1f123\x1fName\x00",
+        b"\x1eabc\x1f\x1f1\x1f1\x1fName\ns\x00\nQ\x00path\x00",
+        b"\x1eabc\x1f\x1f1\x1f1\x1fName\ns\x00\nR100\x00only-old\x00",
         # Copies are never requested (-M only), so a C status is unexpected output.
-        b"\x1eabc\x1f1\x1fName\ns\x00\nC100\x00old\x00new\x00",
+        b"\x1eabc\x1f\x1f1\x1f1\x1fName\ns\x00\nC100\x00old\x00new\x00",
     ],
 )
 def test_malformed_log_output_raises(data: bytes) -> None:

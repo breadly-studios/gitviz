@@ -81,7 +81,7 @@ wheels = [
 
 [[package]]
 name = "gitviz"
-version = "0.9.4"
+version = "0.9.6"
 source = { editable = "." }
 
 [package.dev-dependencies]

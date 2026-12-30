@@ -712,3 +712,105 @@ test("without the file of the whole server the start page is as before", async (
   assert.equal(visible(t, "picker"), true);
   assert.equal(visible(t, "server"), false);
 });
+
+/** Catch the timer of "Play all" and make the clock run fast. */
+function fastClock(ctx) {
+  const [now, realTimeout] = [performance.now.bind(performance), globalThis.setTimeout];
+  let skipped = 0;
+  const clock = { next: null };
+  performance.now = () => now() + (skipped += 100);
+  globalThis.setTimeout = (fn, ms) => (ms === 5000 ? (clock.next = fn) : realTimeout(fn, ms));
+  ctx.after(() => {
+    delete performance.now;
+    globalThis.setTimeout = realTimeout;
+  });
+  return clock;
+}
+
+test("Play all goes on after the list could not be read once", async (ctx) => {
+  const files = { ...FILES };
+  const t = await boot({ files, search: "?data=data/gitviz.json&playall=" });
+  const clock = fastClock(ctx);
+  for (let i = 0; i < 5000 && !clock.next; i++) t.frame();
+  const first = clock.next;
+  clock.next = null;
+  files["data/index.json"] = 502;
+  first();
+  await settle();
+  assert.equal(text(t.$("repo")), "gitviz");
+  assert.ok(clock.next, "it tries again");
+  files["data/index.json"] = INDEX;
+  clock.next();
+  await settle();
+  assert.equal(text(t.$("repo")), "alpha");
+});
+
+test("a link that fails does not leave the picture of another repository", async () => {
+  const t = await boot({ files: FILES, search: "?data=data/gitviz.json" });
+  assert.equal(text(t.$("repo")), "gitviz");
+  history.pushState(null, "", "?data=data/gone.json");
+  history.pushState(null, "", "?data=data/gone.json");
+  const log = console.error;
+  console.error = () => {};
+  history.back();
+  await settle();
+  console.error = log;
+  assert.equal(visible(t, "error"), true);
+  assert.equal(text(t.$("repo")), "");
+  assert.ok(!doc.title.includes("gitviz"));
+  t.frame();
+});
+
+test("a local file does not keep the address of the repository before it", async () => {
+  const t = await boot({ files: FILES, search: "?data=data/gitviz.json" });
+  t.$("file").files = [{ name: "mine.json", text: async () => repoJson("mine") }];
+  t.$("file").dispatch("change");
+  await settle();
+  assert.equal(text(t.$("repo")), "mine");
+  assert.equal(location.search, "");
+  history.back();
+  await settle();
+  assert.equal(text(t.$("repo")), "gitviz", "Back returns to it");
+});
+
+for (const mode of ["web", "galaxy"]) {
+  test(`after a reset of the graphics card the ${mode} view is drawn again`, async (ctx) => {
+    const t = await boot({ files: FILES, search: `?data=data/gitviz.json&view=${mode}` });
+    const clock = fastClock(ctx);
+    let drawn = 0;
+    const real = El.prototype.getContext;
+    const made = [];
+    El.prototype.getContext = function () {
+      if (this === t.$("view")) drawn++;
+      else if (this.id === "" && !made.includes(this)) made.push(this);
+      return real.call(this);
+    };
+    ctx.after(() => {
+      El.prototype.getContext = real;
+    });
+    if (t.$("play").getAttribute("aria-pressed") === "true") for (let i = 0; i < 5000 && t.$("play").getAttribute("aria-pressed") === "true"; i++) t.frame();
+    for (let i = 0; i < 200; i++) t.frame();
+    drawn = 0;
+    t.frame();
+    if (mode === "web") assert.equal(drawn, 0, "a still picture is not drawn again");
+    made.length = 0;
+    t.$("view").dispatch("contextrestored");
+    t.frame();
+    assert.ok(drawn > 0);
+    if (mode === "galaxy") assert.ok(made.length > 0, "with new canvases for the glow");
+    assert.equal(clock.next, null);
+  });
+}
+
+test("a renamed file counts as one file", async () => {
+  const history = { ...JSON.parse(SAMPLE), repo: "gitviz" };
+  history.commits = [
+    { t: 1, a: history.authors[0].id, msg: "add", changes: [["A", "a"]] },
+    { t: 2, a: history.authors[0].id, msg: "rename", changes: [["D", "a"], ["A", "b"]], n: 1 },
+  ];
+  delete history.graph;
+  const t = await boot({ files: { ...FILES, "data/gitviz.json": JSON.stringify(history) }, search: "?data=data/gitviz.json" });
+  t.fireWindow("keydown", { key: "End", target: t.$("view") });
+  for (let i = 0; i < 50; i++) t.frame();
+  assert.match(text(t.$("meta")), /1 file changed/);
+});

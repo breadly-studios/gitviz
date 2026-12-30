@@ -74,3 +74,12 @@ test("stepping two views with the same dt sequence gives identical scenes", () =
   };
   assert.equal(run(), run());
 });
+
+test("a jump back takes the authors away who come later", () => {
+  const h = buildHistory(commits());
+  const v = createView(h, 0);
+  goTo(v, h, 5, ON);
+  assert.ok(v.scene.authors.has(2));
+  goTo(v, h, 1, ON);
+  assert.equal(v.scene.authors.size, 0);
+});

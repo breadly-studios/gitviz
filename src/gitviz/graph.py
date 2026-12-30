@@ -16,7 +16,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import NotRequired, Protocol, TypedDict
 
 from gitviz.gitcmd import MAX_OUTPUT_BYTES, GitError, run_capped
 from gitviz.values import MAX_NAME_LEN, clean_label, clean_name, cut_message, read_time
@@ -70,6 +70,14 @@ class Graph(TypedDict):
     commits: list[GraphCommit]
 
 
+class Dated(Protocol):
+    """A commit that order_by_time() can sort."""
+
+    sha: str
+    parents: list[str]  # those that are not among the commits make no difference
+    time: int
+
+
 @dataclass
 class Node:
     """One commit of the graph. ``parents`` holds only commits that are in the graph."""
@@ -116,15 +124,10 @@ def parse_graph_log(data: bytes) -> list[Node]:
         sha, parents, *dates = (f.decode("ascii", errors="replace") for f in fields[:4])
         author = clean_name(fields[4].decode("utf-8", errors="replace"))
         message = cut_message(body).decode("utf-8", errors="replace")
-        # A commit cannot have been written after it was committed. Taking the earlier
-        # time keeps a wrong clock from moving the commit into the future.
-        # A commit without dates gets 0 here, and its parent's time in order_by_time().
-        times = [t for t in map(read_time, dates) if t is not None]
-        time = min(times, default=0)
         # Parents can be missing when the history was limited.
         kept = [p for p in parents.split() if p in known]
         known.add(sha)
-        nodes.append(Node(sha, kept, time, author, message))
+        nodes.append(Node(sha, kept, commit_time(dates), author, message))
     return nodes
 
 
@@ -176,14 +179,24 @@ def assign_branches(
     return branches, owner
 
 
-def order_by_time(nodes: Sequence[Node]) -> list[tuple[int, Node]]:
+def commit_time(dates: Iterable[str]) -> int:
+    """The time that a commit is shown at, from the dates of its author and its committer.
+
+    A commit cannot have been written after it was committed. Taking the earlier time keeps
+    a wrong clock from moving the commit into the future. A commit without dates gets 0
+    here, and its parent's time in order_by_time().
+    """
+    return min((t for t in map(read_time, dates) if t is not None), default=0)
+
+
+def order_by_time[C: Dated](nodes: Sequence[C]) -> list[tuple[int, C]]:
     """Sort by time while keeping every commit after its parents.
 
     A commit whose clock was behind its parent's is shown at the parent's time.
     """
     times: dict[str, int] = {}
     for node in nodes:
-        times[node.sha] = max([node.time, *(times[p] for p in node.parents)])
+        times[node.sha] = max([node.time, *(times[p] for p in node.parents if p in times)])
     return [(times[n.sha], n) for n in sorted(nodes, key=lambda n: times[n.sha])]
 
 

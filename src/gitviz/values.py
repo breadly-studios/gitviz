@@ -49,7 +49,7 @@ def clean_label(text: str, limit: int, raw: bytes | None = None) -> str:
     ``raw`` is the original of ``text`` where decoding may have lost something.
     """
     short = _CONTROL.sub(_REPLACED, text[:limit])
-    if short == text:
+    if short == text and (raw is None or text.encode("utf-8", errors="replace") == raw):
         return text
     original = text.encode("utf-8", errors="replace") if raw is None else raw
     digest = hashlib.sha256(original).hexdigest()[:16]

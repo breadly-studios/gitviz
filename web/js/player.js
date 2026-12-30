@@ -45,6 +45,7 @@ export function goTo(view, history, n, { hidden, effects }) {
     if (!effects) settle(view.scene, changed ? 60 : 0);
   } else {
     view.files = stateAt(history, n);
+    view.scene.authors.clear(); // whoever is there now may not have come yet at that commit
     setFiles(view.scene, view.files);
     settle(view.scene);
   }
