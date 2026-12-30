@@ -16,11 +16,11 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import IO, Any, NotRequired, TypedDict
 
 from gitviz.gitcmd import (
     MAX_OUTPUT_BYTES,
@@ -38,14 +38,24 @@ from gitviz.graph import (
     read_nodes,
     read_tips,
 )
+from gitviz.values import (
+    ELLIPSIS,
+    MAX_PATH_LEN,
+    clamp,
+    clean_label,
+    clean_name,
+    cut_message,
+    read_time,
+    shown,
+)
 
 log = logging.getLogger("gitviz.extract")
 
 SCHEMA_VERSION = 1
 MAX_MSG_LEN = 120
-ELLIPSIS = "…"
-_FIRST_SECOND = int(datetime(1, 1, 1, tzinfo=UTC).timestamp())
-_LAST_SECOND = int(datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC).timestamp())
+# Far above what the limits on git's output leave possible for ordinary histories.
+MAX_JSON_BYTES = 256 * 1024 * 1024
+_JSON_BATCH = 1000
 
 ENV_BRANCH = "GITVIZ_BRANCH"
 ENV_SINCE = "GITVIZ_SINCE"
@@ -56,19 +66,20 @@ DEFAULT_BRANCH = "HEAD"
 DEFAULT_GIT = "git"
 DEFAULT_LOG_LEVEL = "INFO"
 
-# Every commit header starts with RS and its fields are split by US. With -z, git
-# ends the header and every name-status field with NUL, and paths are emitted raw
-# (no quoting), so NUL is the only byte that can never appear inside a field.
-RECORD_SEP = "\x1e"
-FIELD_SEP = "\x1f"
-# Hash, author time (epoch), author name and email (both after .mailmap), raw body.
-LOG_FORMAT = "%x1e%H%x1f%at%x1f%aN%x1f%aE%x1f%B"
-HEADER_FIELDS = 5
+# Every commit header starts with RS, and US splits the fields before the name. A name can
+# hold any character except a newline, which ends it; the message follows. With -z, git ends
+# the header and every name-status field with NUL, and paths are emitted raw (no quoting).
+RECORD_SEP = b"\x1e"
+FIELD_SEP = b"\x1f"
+# Hash, author time (epoch), author name (after .mailmap), raw body. Without the email
+# address: nothing needs it, so it is never read.
+LOG_FORMAT = "%x1e%H%x1f%at%x1f%aN%n%B"
 
 # Statuses git prints for --name-status with -M. R carries a similarity score. Copy
 # detection (C) is never requested, so a C status is treated as unexpected output.
 _SIMPLE_STATUS = re.compile(r"[AMDT]")
 _RENAME_STATUS = re.compile(r"R\d*")
+MAX_STATUS_BYTES = 16
 
 # Commits, branch tips by name, and the name of the main branch.
 type GraphInput = tuple[Sequence[Node], Mapping[str, str], str]
@@ -119,7 +130,6 @@ class Commit:
     sha: str
     time: int
     author_name: str
-    author_email: str
     message: str
     changes: list[Change] = field(default_factory=list)
 
@@ -175,25 +185,6 @@ def git_log_command(
 # --- parsing ------------------------------------------------------------------
 
 
-def _clamp(epoch: int) -> int:
-    """Broken clocks can put a commit outside the years 1 to 9999, which no viewer can show."""
-    return min(max(epoch, _FIRST_SECOND), _LAST_SECOND)
-
-
-def _parse_header(token: str, previous: int) -> Commit:
-    fields = token[len(RECORD_SEP) :].split(FIELD_SEP, HEADER_FIELDS - 1)
-    if len(fields) != HEADER_FIELDS:
-        raise ExtractError(f"malformed commit header in git output: {token[:80]!r}")
-    sha, time_text, name, email, body = fields
-    try:
-        # Old tools wrote commits without a date. git prints nothing for it then, and the
-        # commit is shown at the time of the one before it.
-        time = int(time_text) if time_text else previous
-    except ValueError as err:
-        raise ExtractError(f"commit {sha}: bad author time {time_text!r}") from err
-    return Commit(sha=sha, time=_clamp(time), author_name=name, author_email=email, message=body)
-
-
 def parse_log(data: bytes) -> list[Commit]:
     """Parse ``git log -z --name-status`` output produced with LOG_FORMAT."""
     tokens = data.split(b"\0")
@@ -213,26 +204,42 @@ def parse_log(data: bytes) -> list[Commit]:
             invalid += 1
             return raw.decode("utf-8", errors="replace")
 
+    def parse_header(token: bytes, previous: int) -> Commit:
+        head, newline, body = token[len(RECORD_SEP) :].partition(b"\n")
+        fields = head.split(FIELD_SEP, 2)
+        if len(fields) != 3 or not newline:
+            raise ExtractError(f"malformed commit header in git output: {shown(token)}")
+        sha, time_text, name = fields
+        # Old tools wrote commits without a date. git prints nothing for it then, and the
+        # commit is shown at the time of the one before it.
+        time = read_time(time_text.decode("ascii", errors="replace"))
+        return Commit(
+            sha=sha.decode("ascii", errors="replace"),
+            time=previous if time is None else time,
+            author_name=clean_name(decode(name)),
+            message=decode(cut_message(body)),
+        )
+
     def take_path(status: str) -> str:
         nonlocal i
         if i >= len(tokens):
             sha = current.sha if current else "?"
-            raise ExtractError(f"commit {sha}: missing path after status {status!r}")
-        path = decode(tokens[i])
+            raise ExtractError(f"commit {sha[:64]}: missing path after status {shown(status)}")
+        path = clean_label(decode(tokens[i]), MAX_PATH_LEN, tokens[i])
         i += 1
         return path
 
     while i < len(tokens):
-        token = decode(tokens[i])
+        token = tokens[i]
         i += 1
         if token.startswith(RECORD_SEP):
-            current = _parse_header(token, current.time if current else 0)
+            current = parse_header(token, current.time if current else 0)
             commits.append(current)
             continue
         if current is None:
-            raise ExtractError(f"unexpected git output before first commit: {token[:80]!r}")
+            raise ExtractError(f"unexpected git output before first commit: {shown(token)}")
         # git puts a newline between the header and the first name-status entry.
-        status = token.lstrip("\n")
+        status = token[:MAX_STATUS_BYTES].decode("ascii", errors="replace").lstrip("\n")
         if _SIMPLE_STATUS.fullmatch(status):
             kind = "M" if status == "T" else status
             current.changes.append(Change(kind, take_path(status)))
@@ -242,7 +249,7 @@ def parse_log(data: bytes) -> list[Commit]:
             current.changes.append(Change("D", old))
             current.changes.append(Change("A", new))
         else:
-            raise ExtractError(f"commit {current.sha}: unknown change status {status!r}")
+            raise ExtractError(f"commit {current.sha[:64]}: unknown change status {shown(status)}")
     if invalid:
         # Once, and without the text: a history can have a million of these, with addresses.
         log.warning("replaced invalid UTF-8 in %d paths and messages", invalid)
@@ -251,7 +258,7 @@ def parse_log(data: bytes) -> list[Commit]:
 
 def iso_time(epoch: int) -> str:
     """UTC time as text."""
-    return datetime.fromtimestamp(_clamp(epoch), UTC).isoformat().replace("+00:00", "Z")
+    return datetime.fromtimestamp(clamp(epoch), UTC).isoformat().replace("+00:00", "Z")
 
 
 # --- document -----------------------------------------------------------------
@@ -266,10 +273,10 @@ def first_line(message: str, limit: int = MAX_MSG_LEN) -> str:
 
 
 def build_document(repo_name: str, commits: Sequence[Commit], now: datetime) -> Document:
-    """Build the viewer document. Emails are used only to know identities and never emitted."""
+    """Build the viewer document."""
     ordered = sorted(commits, key=lambda c: c.time)  # sorted() is stable
-    # Authors are identified by name only in the output. Identities with the same name
-    # but different emails therefore share one id; emails never leave this function.
+    # Authors are identified by name only. Identities with the same name but different
+    # emails therefore share one id.
     ids: dict[str, int] = {}
     authors: list[AuthorEntry] = []
     entries: list[CommitEntry] = []
@@ -314,7 +321,7 @@ def build_graph(
             author_id = ids[node.author] = len(authors)
             authors.append({"id": author_id, "name": node.author})
         entry: GraphCommit = {
-            "t": _clamp(time),
+            "t": clamp(time),
             "a": author_id,
             "b": owner[node.sha],
             "p": [index[p] for p in node.parents],
@@ -397,30 +404,72 @@ def extract(
     return doc
 
 
-def write_json(doc: Document, out: Path) -> None:
+def _json_pieces(value: Any) -> Iterator[str]:
+    """The same text as from json.dumps, in pieces, so that it is never in memory as a whole."""
+    if isinstance(value, dict):
+        opening = "{"
+        for key, item in value.items():
+            yield f"{opening}{json.dumps(key, ensure_ascii=False)}:"
+            yield from _json_pieces(item)
+            opening = ","
+        yield "{}" if opening == "{" else "}"
+    elif isinstance(value, list) and value:
+        opening = "["
+        if isinstance(value[0], dict):
+            for item in value:
+                yield opening
+                yield from _json_pieces(item)
+                opening = ","
+        else:
+            for start in range(0, len(value), _JSON_BATCH):
+                batch = value[start : start + _JSON_BATCH]
+                text = json.dumps(batch, ensure_ascii=False, separators=(",", ":"))
+                yield f"{opening}{text[1:-1]}"
+                opening = ","
+        yield "]"
+    else:
+        yield json.dumps(value, ensure_ascii=False)
+
+
+def _json_bytes(doc: Document, max_bytes: int | None) -> Iterator[bytes]:
+    size = 0
+    # Encode explicitly: the file format is UTF-8 whatever the locale says.
+    for piece in _json_pieces(doc):
+        payload = piece.encode("utf-8")
+        size += len(payload)
+        if max_bytes is not None and size > max_bytes:
+            raise HistoryTooLargeError(f"more than {max_bytes >> 20} MB of JSON")
+        yield payload
+    yield b"\n"
+
+
+def write_json(doc: Document, out: Path, max_bytes: int | None = MAX_JSON_BYTES) -> None:
     """Write atomically so a failed run never leaves a half-written file behind."""
-    text = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
-    # Encode once, explicitly: the file format is UTF-8 whatever the locale says.
-    payload = text.encode("utf-8")
+    pieces = _json_bytes(doc, max_bytes)
     if str(out) == "-":
         sys.stdout.flush()
-        sys.stdout.buffer.write(payload)
+        sys.stdout.buffer.writelines(pieces)
         sys.stdout.buffer.flush()
         return
-    write_bytes_atomic(payload, out)
+    _write_atomic(pieces, out)
 
 
 def write_bytes_atomic(payload: bytes, out: Path) -> None:
     """Replace ``out`` with ``payload`` in one rename; on error the old file stays."""
+    _write_atomic([payload], out)
+
+
+def _write_atomic(pieces: Iterable[bytes], out: Path) -> None:
     directory = out.parent if str(out.parent) else Path()
     tmp_name: str | None = None
     replaced = False
     try:
+        tmp: IO[bytes]
         with tempfile.NamedTemporaryFile(
             "wb", dir=directory, prefix=f".{out.name}.", delete=False
         ) as tmp:
             tmp_name = tmp.name
-            tmp.write(payload)
+            tmp.writelines(pieces)
             # NamedTemporaryFile creates 0600; give the final file normal umask permissions
             # so other users (for example a web server) can read it.
             os.fchmod(tmp.fileno(), 0o666 & ~_current_umask())
@@ -495,7 +544,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         git = _env(ENV_GIT, DEFAULT_GIT) or DEFAULT_GIT
         try:
             doc = extract(args.repo, args.branch, args.since, args.until, git=git)
-            write_json(doc, args.output)
+            write_json(doc, args.output, max_bytes=None)  # the caller's own repository
         except ExtractError as err:
             log.error("%s", err)
             return 1

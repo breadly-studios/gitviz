@@ -65,7 +65,7 @@ from gitviz.fetch import (
     MAX_MAILMAP_BYTES,
 )
 from gitviz.gitcmd import GitError, GitTimeoutError, run_capped
-from gitviz.server import Recent, build_server, recent_commits
+from gitviz.server import Recent, build_server, keep_newest, recent_commits
 
 log = logging.getLogger("gitviz.runner")
 
@@ -585,7 +585,9 @@ def summarize(repo: Repo, doc: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def remember(repo: Repo, doc: Mapping[str, Any], state: State) -> None:
-    state.recent[repo.name] = recent_commits(doc, time.time())
+    now = time.time()
+    state.recent[repo.name] = recent_commits(doc, now)
+    state.recent = keep_newest(state.recent, now)
     state.entries[repo.name] = summarize(repo, doc)
 
 
@@ -595,7 +597,7 @@ def write_index(cfg: Config, repos: Sequence[Repo], state: State) -> None:
     Also writes the recent commits of the same repositories to one file.
     """
     entries: list[dict[str, Any]] = []
-    recent: list[tuple[str, bool, Recent]] = []
+    listed: list[Repo] = []
     for repo in repos:
         path = cfg.out_dir / f"{repo.name}.json"
         if not path.is_file():
@@ -605,9 +607,11 @@ def write_index(cfg: Config, repos: Sequence[Repo], state: State) -> None:
                 doc = json.loads(path.read_text(encoding="utf-8"))
                 remember(repo, doc, state)
             entries.append(state.entries[repo.name])
-            recent.append((repo.path, repo.mirror, state.recent[repo.name]))
+            listed.append(repo)
         except (OSError, ValueError, KeyError, TypeError, IndexError) as err:
             log.warning("leaving %s out of the index: %s", path, err)
+    # Only now, because each one that was read can shorten what is kept of the others.
+    recent = [(repo.path, repo.mirror, state.recent[repo.name]) for repo in listed]
     # The index last: the viewer looks for the other file only when there is an index.
     for value, name in ((build_server(recent, time.time()), SERVER_NAME), (entries, INDEX_NAME)):
         payload = (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
@@ -635,6 +639,11 @@ def run_cycle(cfg: Config, stop: threading.Event, state: State | None = None) ->
         repos = list_repos(cfg)
         log.info("%s has %d repositories", cfg.base_url, len(repos))
         remove_others(cfg, repos)
+        names = {repo.name for repo in repos}
+        state.recent = {name: r for name, r in state.recent.items() if name in names}
+        state.entries = {name: e for name, e in state.entries.items() if name in names}
+        state.refs = {name: r for name, r in state.refs.items() if name in names}
+        state.replaced = {name: r for name, r in state.replaced.items() if name in names}
     failed: list[str] = []
     for repo in repos:
         if stop.is_set():

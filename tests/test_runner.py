@@ -32,6 +32,7 @@ from gitviz.runner import (
     load_config,
     run_cycle,
 )
+from gitviz.server import build_server, keep_newest
 
 from .conftest import BASE_TIME, GitRepo
 
@@ -791,6 +792,27 @@ def test_server_document_has_every_repository(
     run_cycle(cfg, threading.Event(), state)
     assert read_json(path)["commits"] == []
     assert index_names(data_dir) == ["ann/app", "bob/copy"]
+
+
+def test_the_shared_limit_also_holds_after_a_restart(
+    forge: Forge, data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = ["alpha", "beta", "gamma"]
+    for name in names:
+        forge.add(name, commits=3)
+    cfg = make_config(forge, data_dir, *names)
+    assert run_cycle(cfg, threading.Event()) == []
+    held: list[int] = []
+
+    def count(repos: Any, now: float) -> Any:
+        held.append(sum(len(recent.commits) for _, _, recent in repos))
+        return build_server(repos, now)
+
+    monkeypatch.setattr(runner, "build_server", count)
+    monkeypatch.setattr(runner, "keep_newest", partial(keep_newest, max_commits=4))
+    monkeypatch.setattr(time, "time", lambda: BASE_TIME + 3600.0)
+    runner.write_index(cfg, [runner.Repo(n, n) for n in names], runner.State())
+    assert held == [4]
 
 
 def test_owner_narrows_all_repositories(server: ForgejoServer, data_dir: Path) -> None:

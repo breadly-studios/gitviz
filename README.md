@@ -133,10 +133,14 @@ reached only through a merge belong to a deleted branch named in the merge messa
 - `--since` and `--until` filter by committer date (git's behavior); `t` is author date.
 - Paths and messages are read as UTF-8. Invalid bytes are replaced with `U+FFFD` and a
   warning is logged.
+- Very long values are cut: author names after 200 characters, paths after 1024 and names of
+  live branches after 200. Control characters without a short form in JSON become `U+FFFD`.
+  A path or live branch name that was changed ends in `…` and a hash of the original, so
+  that two of them stay apart.
 
 ### Privacy
 
-Author emails are never written to the output. Authors are identified by name after
+Author emails are not read, so they are never in the output. Authors are identified by name after
 applying the repository's `.mailmap`, so identities with the same name and different
 emails share one `id`. Commit hashes are not written either.
 

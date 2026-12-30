@@ -8,9 +8,17 @@ from pathlib import Path
 
 import pytest
 
+from gitviz import graph
 from gitviz.extract import Document, extract
 from gitviz.gitcmd import GitError, run_capped
-from gitviz.graph import Node, merged_branch_name, order_by_time, parse_graph_log
+from gitviz.graph import (
+    MAX_BRANCH_NAME,
+    Node,
+    assign_branches,
+    merged_branch_name,
+    order_by_time,
+    parse_graph_log,
+)
 from tests.conftest import BASE_TIME, GitRepo
 
 
@@ -181,7 +189,7 @@ def test_equal_times_keep_topological_order() -> None:
     assert [n.sha for _, n in order_by_time(nodes)] == ["a", "b", "c"]
 
 
-@pytest.mark.parametrize("data", [b"only one field\0", b"a\x1f\x1fx\x1fy\x1fn\x1fm\0"])
+@pytest.mark.parametrize("data", [b"only one field\0", b"a\x1f\x1f1\x1f1\nm\0"])
 def test_malformed_graph_log_is_an_error(data: bytes) -> None:
     with pytest.raises(GitError):
         parse_graph_log(data)
@@ -202,3 +210,28 @@ def test_time_limit_holds_when_only_a_helper_is_left() -> None:
     with pytest.raises(GitError, match="timed out"):
         run_capped(["sh", "-c", "sleep 5 & exit 0"], timeout=0.2)
     assert time.monotonic() - started < 3
+
+
+def test_a_merge_names_all_its_branches_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def name(message: str) -> str:
+        calls.append(message)
+        return "topic"
+
+    monkeypatch.setattr(graph, "merged_branch_name", name)
+    nodes = [Node(sha, [], 1, "Ann", "Work") for sha in "abcd"]
+    nodes.append(Node("m", list("abcd"), 2, "Ann", "Merge"))
+    branches, owner = assign_branches(nodes, {"main": "m"}, "main")
+    assert calls == ["Merge"]
+    assert [b.name for b in branches] == ["main", "topic", "topic", "topic"]
+    assert len(owner) == 5
+
+
+def test_branch_names_have_a_limit() -> None:
+    assert len(merged_branch_name(f"Fix it (#{'1' * 5000})")) <= MAX_BRANCH_NAME
+    assert merged_branch_name(f"Fix it (#{'1' * 500})") == "PR #" + "1" * (MAX_BRANCH_NAME - 4)
+    long = "x" * 5000
+    nodes = [Node("a", [], 1, "Ann", "Work"), Node("b", ["a"], 2, "Ann", "Work")]
+    branches, _ = assign_branches(nodes, {"main": "a", f"{long}1": "b"}, "main")
+    assert len(branches[1].name) == 200

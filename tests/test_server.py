@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from gitviz.extract import extract
-from gitviz.server import DAY, Recent, RecentCommit, build_server, recent_commits
+from gitviz.server import DAY, Recent, RecentCommit, build_server, keep_newest, recent_commits
 
 from .conftest import BASE_TIME, GitRepo
 
@@ -74,3 +74,34 @@ def test_recent_commits_come_from_all_branches(repo: GitRepo) -> None:
     ]
     assert recent_commits(doc, BASE_TIME + 8 * DAY).commits == []
     assert recent_commits({"authors": [], "commits": []}, NOW).commits == []
+
+
+def test_all_repositories_share_one_limit() -> None:
+    repos = {
+        "busy": Recent([commit(3 - i / 10, f"busy {i}") for i in range(5)]),
+        "ahead": Recent([commit(-0.01, "ahead")]),
+        "quiet": Recent([commit(1, "quiet")]),
+    }
+    assert keep_newest(repos, NOW, max_commits=7) == repos
+    kept = keep_newest(repos, NOW, max_commits=3)
+    assert {name: [c.message for c in r.commits] for name, r in kept.items()} == {
+        "busy": ["busy 3", "busy 4"],
+        "ahead": [],
+        "quiet": ["quiet"],
+    }
+    doc = build_server([(name, False, r) for name, r in kept.items()], NOW)
+    assert doc["truncated"] is True
+    # What was left out is too old for the document by then.
+    later = NOW + 5 * DAY
+    doc = build_server([(name, False, r) for name, r in kept.items()], later)
+    assert "truncated" not in doc
+
+
+def test_commits_far_ahead_are_not_kept(repo: GitRepo) -> None:
+    for minutes in (0, 30, 90):
+        repo.commit(f"{minutes}", when=BASE_TIME + minutes * 60, allow_empty=True)
+    # The earlier of both dates counts, so both have to be ahead.
+    doc = extract(repo.path)
+    for entry, minutes in zip(doc["graph"]["commits"], (0, 30, 90), strict=True):
+        entry["t"] = BASE_TIME + minutes * 60
+    assert [c.message for c in recent_commits(doc, BASE_TIME).commits] == ["0", "30"]

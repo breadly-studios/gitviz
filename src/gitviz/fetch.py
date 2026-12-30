@@ -440,6 +440,9 @@ class Fetcher:
                 json.dumps(meta, ensure_ascii=False).encode(),
                 self.folder / f"{target.key}{META_SUFFIX}",
             )
+        except HistoryTooLargeError as err:
+            log.warning("%s: %s", target.url, err)
+            raise FetchError(f"The history of {target.url} is too large to show.") from err
         except ExtractError as err:
             log.error("%s", err)
             raise FetchError("The server could not save the result.") from err

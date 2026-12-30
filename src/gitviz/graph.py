@@ -19,13 +19,16 @@ from pathlib import Path
 from typing import NotRequired, TypedDict
 
 from gitviz.gitcmd import MAX_OUTPUT_BYTES, GitError, run_capped
+from gitviz.values import MAX_NAME_LEN, clean_label, clean_name, cut_message, read_time
 
 log = logging.getLogger("gitviz.graph")
 
-FIELD_SEP = "\x1f"
-GRAPH_FORMAT = "%H%x1f%P%x1f%at%x1f%ct%x1f%aN%x1f%B"
-GRAPH_FIELDS = 6
-MAX_BRANCH_NAME = 80
+FIELD_SEP = b"\x1f"
+# A newline ends the author's name, the only field here that can hold any other character.
+GRAPH_FORMAT = "%H%x1f%P%x1f%at%x1f%ct%x1f%aN%n%B"
+GRAPH_FIELDS = 5
+MAX_BRANCH_NAME = 80  # of a branch that is gone
+MAX_SUBJECT = 4096
 UNNAMED_BRANCH = "merged branch"
 
 # When two branches share commits, the one that usually lives longest gets them.
@@ -86,15 +89,15 @@ class Branch:
 
 def merged_branch_name(message: str) -> str:
     """The merged branch named in a merge commit's subject, or a generic name."""
-    subject = message.strip().split("\n", 1)[0]
+    subject = message.strip().split("\n", 1)[0][:MAX_SUBJECT]
     for pattern in _MERGE_NAMES:
         match = pattern.match(subject)
         if match:
             name = match.group(1).removeprefix("origin/")
-            return name[:MAX_BRANCH_NAME]
+            return clean_name(name[:MAX_BRANCH_NAME])
     pull = _PR_SUFFIX.search(subject.rstrip())
     if pull:
-        return f"PR #{pull.group(1)}"
+        return f"PR #{pull.group(1)}"[:MAX_BRANCH_NAME]
     return UNNAMED_BRANCH
 
 
@@ -105,18 +108,18 @@ def parse_graph_log(data: bytes) -> list[Node]:
     for raw in data.split(b"\0"):
         if not raw:
             continue
-        fields = raw.decode("utf-8", errors="replace").split(FIELD_SEP, GRAPH_FIELDS - 1)
-        if len(fields) != GRAPH_FIELDS:
+        head, newline, body = raw.partition(b"\n")
+        fields = head.split(FIELD_SEP, GRAPH_FIELDS - 1)
+        if len(fields) != GRAPH_FIELDS or not newline:
             raise GitError("malformed commit in git output")
-        sha, parents, author_time, commit_time, author, message = fields
-        try:
-            # A commit cannot have been written after it was committed. Taking the earlier
-            # time keeps a wrong clock from moving the commit into the future.
-            # A commit without dates gets 0 here, and its parent's time in order_by_time().
-            times = [int(t) for t in (author_time, commit_time) if t]
-            time = min(times, default=0)
-        except ValueError as err:
-            raise GitError(f"commit {sha}: bad time") from err
+        sha, parents, *dates = (f.decode("ascii", errors="replace") for f in fields[:4])
+        author = clean_name(fields[4].decode("utf-8", errors="replace"))
+        message = cut_message(body).decode("utf-8", errors="replace")
+        # A commit cannot have been written after it was committed. Taking the earlier
+        # time keeps a wrong clock from moving the commit into the future.
+        # A commit without dates gets 0 here, and its parent's time in order_by_time().
+        times = [t for t in map(read_time, dates) if t is not None]
+        time = min(times, default=0)
         # Parents can be missing when the history was limited.
         kept = [p for p in parents.split() if p in known]
         known.add(sha)
@@ -133,6 +136,7 @@ def assign_branches(
     branches: list[Branch] = []
 
     def claim(tip: str, name: str, live: bool) -> None:
+        name = clean_label(name, MAX_NAME_LEN)
         chain: list[str] = []
         sha: str | None = tip
         while sha is not None and sha in by_sha and sha not in owner:
@@ -153,14 +157,17 @@ def assign_branches(
         if nodes and not branches:
             # Viewers draw the first branch as the main one, so it is listed even when a
             # date or commit limit left none of its commits.
-            branches.append(Branch(head, True))
+            branches.append(Branch(clean_label(head, MAX_NAME_LEN), True))
     for name in sorted((n for n in tips if n != head), key=order):
         claim(tips[name], name, True)
     # Children come before parents here, so a merge is always owned before it is visited.
     for node in reversed(nodes):
-        for parent in node.parents[1:]:
-            if parent not in owner:
-                claim(parent, merged_branch_name(node.message), False)
+        merged = [p for p in node.parents[1:] if p not in owner]
+        if merged:
+            name = merged_branch_name(node.message)
+            for parent in merged:
+                if parent not in owner:  # one of the others may have claimed it
+                    claim(parent, name, False)
     # Reached by none of the tips we know: possible only if refs changed while reading.
     for node in reversed(nodes):
         if node.sha not in owner:
@@ -288,4 +295,4 @@ def read_nodes(
 
 
 def _record_sha(record: bytes) -> bytes:
-    return record.split(FIELD_SEP.encode(), 1)[0]
+    return record.split(FIELD_SEP, 1)[0]

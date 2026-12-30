@@ -395,12 +395,12 @@ def test_ref_that_looks_like_an_option_is_rejected(repo: GitRepo) -> None:
     "data",
     [
         b"garbage without header\x00",
-        b"\x1eabc\x1f123\x1fName\x1fsubject\x00",
-        b"\x1eabc\x1fnot-a-number\x1fName\x1fe\x1fsubject\x00",
-        b"\x1eabc\x1f1\x1fName\x1fe\x1fs\x00\nQ\x00path\x00",
-        b"\x1eabc\x1f1\x1fName\x1fe\x1fs\x00\nR100\x00only-old\x00",
+        b"\x1eabc\x1f123\nsubject\x00",
+        b"\x1eabc\x1f123\x1fName\x00",
+        b"\x1eabc\x1f1\x1fName\ns\x00\nQ\x00path\x00",
+        b"\x1eabc\x1f1\x1fName\ns\x00\nR100\x00only-old\x00",
         # Copies are never requested (-M only), so a C status is unexpected output.
-        b"\x1eabc\x1f1\x1fName\x1fe\x1fs\x00\nC100\x00old\x00new\x00",
+        b"\x1eabc\x1f1\x1fName\ns\x00\nC100\x00old\x00new\x00",
     ],
 )
 def test_malformed_log_output_raises(data: bytes) -> None:

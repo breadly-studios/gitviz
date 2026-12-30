@@ -17,6 +17,8 @@ SERVER_DAYS = 7
 DAY = 86400
 # The most recent ones are kept. A mirror of a busy project can bring thousands a week.
 MAX_SERVER_COMMITS = 20000
+# A clock may be a little ahead: such a commit is kept until its time has come.
+CLOCK_AHEAD = 3600
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,8 @@ class Recent:
     """What one repository adds to the server's document."""
 
     commits: list[RecentCommit] = field(default_factory=list)
+    # The time of the newest one that was left out because there were too many.
+    left_out: int | None = None
 
 
 class RepoEntry(TypedDict):
@@ -81,9 +85,34 @@ def recent_commits(doc: Mapping[str, Any], now: float) -> Recent:
                 changed=c.get("n"),
             )
             for c in graph["commits"]
-            if c["t"] >= oldest
+            if oldest <= c["t"] <= now + CLOCK_AHEAD
         ]
     )
+
+
+def keep_newest(
+    repos: Mapping[str, Recent], now: float, max_commits: int = MAX_SERVER_COMMITS
+) -> dict[str, Recent]:
+    """The most recent commits of all repositories together. The rest would not be shown."""
+    if sum(len(r.commits) for r in repos.values()) <= max_commits:
+        return dict(repos)
+
+    def rank(commit: RecentCommit) -> tuple[bool, int]:
+        # One that cannot be shown yet must not push out one that can.
+        return (commit.time <= now, commit.time)
+
+    ranked = sorted(
+        ((name, c) for name, recent in repos.items() for c in recent.commits),
+        key=lambda item: rank(item[1]),
+    )
+    kept = {name: Recent([], recent.left_out) for name, recent in repos.items()}
+    for name, commit in ranked[:-max_commits]:
+        if commit.time <= now:
+            kept[name].left_out = max(commit.time, kept[name].left_out or commit.time)
+    chosen = {id(c) for _, c in ranked[-max_commits:]}
+    for name, recent in repos.items():
+        kept[name].commits = [c for c in recent.commits if id(c) in chosen]
+    return kept
 
 
 def build_server(
@@ -99,6 +128,7 @@ def build_server(
     """
     end = int(now)
     start = end - SERVER_DAYS * DAY
+    repos = list(repos)
     found = [
         (commit, name, mirror)
         for name, mirror, recent in repos
@@ -141,6 +171,6 @@ def build_server(
         "repos": [entry for _, entry in entries.values()],
         "commits": commits,
     }
-    if len(kept) < len(found):
+    if len(kept) < len(found) or any((r.left_out or start - 1) >= start for _, _, r in repos):
         doc["truncated"] = True
     return doc
