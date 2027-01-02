@@ -2,6 +2,18 @@
 
 What is different in each version. Versions before 0.9.7 have only their tags.
 
+## 0.9.9
+
+### When you update
+
+If you use a token and want to keep showing private repositories, name them in `GITVIZ_REPOS`, together with the others
+that you want to see.
+
+### Changed
+
+- With `GITVIZ_REPOS=*`, private repositories are left out, also when the token can read them. What was stored of them is
+  deleted in the first round after the update.
+
 ## 0.9.8
 
 ### When you update

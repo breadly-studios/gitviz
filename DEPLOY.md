@@ -59,8 +59,8 @@ of the viewer keeps working.
 Use a **read-only** token: in Forgejo, *Settings > Applications > Generate new token*,
 select only **repository: Read** (`read:repository`) and no other scope. The token's
 user must be able to read every repository that should be shown. Public repositories need
-no token. **With a token, `GITVIZ_REPOS=*` also shows the private repositories that the
-token can read**, to everyone who can open the viewer.
+no token. `GITVIZ_REPOS=*` leaves private repositories out, also when the token can read them.
+**To show one, name it in `GITVIZ_REPOS`**: then everyone who can open the viewer sees it.
 
 The token is sent to `GITVIZ_GIT_BASE_URL` only. git gets it through a credential helper
 that reads it from the environment at the moment git asks for it. It is never put in a URL, in a command line,
@@ -75,9 +75,9 @@ placeholder values. Never commit real values.
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `GITVIZ_GIT_BASE_URL` | yes | | Base URL of the Forgejo server, for example `https://git.example.org` or `http://host:3000`. It must not redirect. Repositories are fetched from `<base>/<owner>/<name>.git`. |
-| `GITVIZ_REPOS` | no | `*` | `*` is every repository on the server that has commits, of all owners, including mirrors, forks and archived ones. Or comma-separated names, for example `website,tools`: letters, digits, `.`, `_`, `-`; `index` is reserved. |
+| `GITVIZ_REPOS` | no | `*` | `*` is every public repository on the server that has commits, of all owners, including mirrors, forks and archived ones. Or comma-separated names, for example `website,tools`: letters, digits, `.`, `_`, `-`; `index` is reserved. |
 | `GITVIZ_OWNER` | with a list of names | empty | User or organization that owns the repositories, for example `example`. With `*`, shows only that owner's. |
-| `GITVIZ_FORGEJO_TOKEN` | for private repos | empty | Read-only Forgejo access token (see step 2). Secret. |
+| `GITVIZ_FORGEJO_TOKEN` | for private repos that you name | empty | Read-only Forgejo access token (see step 2). Secret. |
 | `GITVIZ_INTERVAL` | no | `3600` | Seconds to wait between two refresh cycles. A repository without new commits costs one small request. |
 | `GITVIZ_MAX_COMMITS` | no | `20000` | Of a longer history only the most recent commits are shown. If the changed files of those are still too many, a quarter of them is tried, and so on. |
 | `GITVIZ_BRANCH` | no | `HEAD` | Main branch of the picture; the Galaxy view shows only this ref. `HEAD` is each repository's default branch. It does **not** hide other branches: the Branches view shows the commits of all of them. |

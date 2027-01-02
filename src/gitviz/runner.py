@@ -401,10 +401,23 @@ def _list_page(cfg: Config, page: int) -> tuple[list[Any], int | None]:
     return items, count
 
 
+def _hidden(item: dict[str, Any]) -> bool:
+    """Whether the server shows this repository only to people who sign in."""
+    owner = item.get("owner")
+    visibility = owner.get("visibility") if isinstance(owner, dict) else None
+    return bool(
+        item.get("private") or item.get("internal") or visibility not in {None, "", "public"}
+    )
+
+
 def list_repos(cfg: Config) -> list[Repo]:
-    """Every repository on the server that has commits, most recently changed first."""
+    """Every public repository on the server that has commits, most recently changed first.
+
+    The token may read private ones too, but everyone who can open the viewer would see them.
+    They are shown only when GITVIZ_REPOS names them.
+    """
     found: dict[str, tuple[str, Repo]] = {}
-    seen = 0
+    seen = hidden = 0
     for page in range(1, MAX_LIST_PAGES + 1):
         items, total = _list_page(cfg, page)
         seen += len(items)
@@ -412,6 +425,9 @@ def list_repos(cfg: Config) -> list[Repo]:
             path = item.get("full_name") if isinstance(item, dict) else None
             if not isinstance(path, str) or not _FULL_NAME_RE.fullmatch(path):
                 log.warning("skipping a repository with an unexpected name: %.200r", path)
+                continue
+            if _hidden(item):
+                hidden += 1
                 continue
             owner, _, name = path.partition("/")
             if {owner, name} & {".", ".."} or item.get("empty"):
@@ -429,7 +445,9 @@ def list_repos(cfg: Config) -> list[Repo]:
             break
     else:
         log.warning("the server has more repositories than are shown")
-    if not found:
+    if hidden:
+        log.info("%d private repositories are left out. GITVIZ_REPOS can name them", hidden)
+    elif not found:
         raise ListError(f"{cfg.base_url} lists no repositories with commits")
     return [repo for _, repo in sorted(found.values(), key=lambda f: f[0], reverse=True)]
 

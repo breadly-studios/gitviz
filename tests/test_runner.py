@@ -1155,6 +1155,42 @@ def test_renamed_repository_is_followed_only_when_it_was_named(
         http.server_close()
 
 
+def test_private_repositories_are_shown_only_when_they_are_named(
+    server: ForgejoServer, data_dir: Path
+) -> None:
+    server.add("home/open", private=False, internal=False, owner={"visibility": "public"})
+    for path in ("home/turned", "home/members", "closed/team"):
+        server.add(path)
+    cfg = server.config(data_dir)
+    assert run_cycle(cfg, threading.Event()) == []
+    assert len(list(cfg.repos_dir.glob("*.git"))) == 4
+
+    changes: list[dict[str, Any]] = [
+        {"private": True},
+        {"internal": True},
+        {"owner": {"visibility": "limited"}},
+    ]
+    for item, change in zip(server.handler.listed[1:], changes, strict=True):
+        item.update(change)
+    assert run_cycle(cfg, threading.Event()) == []
+    kept = runner.file_name("home/open")
+    assert [path.name for path in cfg.repos_dir.glob("*.git")] == [f"{kept}.git"]
+    assert {path.stem for path in cfg.out_dir.glob("*.json")} - {"index", "_server"} == {kept}
+    assert not any(
+        word in path.read_text()
+        for path in cfg.out_dir.glob("*.json")
+        for word in ("turned", "members", "team")
+    )
+
+    server.handler.listed[0]["private"] = True
+    assert run_cycle(cfg, threading.Event()) == []
+    assert not list(cfg.repos_dir.glob("*.git")), "the last one goes too"
+
+    named = server.config(data_dir, GITVIZ_OWNER="home", GITVIZ_REPOS="turned")
+    assert run_cycle(named, threading.Event()) == []
+    assert [path.name for path in cfg.repos_dir.glob("*.git")] == ["turned.git"]
+
+
 def test_a_taken_file_name_stays_with_the_older_repository(
     server: ForgejoServer,
     data_dir: Path,
