@@ -4,7 +4,7 @@ services:
     build:
       context: .
       target: extract
-    image: gitviz-extract:0.9.7
+    image: gitviz-extract:0.9.8
     pull_policy: build
     restart: unless-stopped
     # Anyone who can push or open the page can cause log lines, so the log has a limit.
@@ -42,7 +42,7 @@ services:
     build:
       context: .
       target: web
-    image: gitviz-web:0.9.7
+    image: gitviz-web:0.9.8
     pull_policy: build
     restart: unless-stopped
     # Anyone who can push or open the page can cause log lines, so the log has a limit.

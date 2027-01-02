@@ -66,6 +66,12 @@ test("the design language comes before our own styles, with its fonts and pictur
   }
 });
 
+test("the city behind the start page lives: its element comes first, and its script is the one of the design language", () => {
+  assert.match(html, /<div class="picker-page br-backdrop"><div class="br-living" aria-hidden="true"><\/div>/);
+  assert.match(html, /<script src="breadly\/breadly-living\.js" defer><\/script>/);
+  assert.ok(read("breadly/breadly-living.js").includes(".br-living"));
+});
+
 test("no text has a fixed size, so all of it follows the text size of the browser", () => {
   assert.doesNotMatch(read("style.css"), /\bfont(-size)?:[^;]*\dpx/);
 });
